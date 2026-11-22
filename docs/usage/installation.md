@@ -72,7 +72,10 @@ OQTOPUS CLI v2 publishes prebuilt binaries for:
 | macOS    | Apple silicon (`arm64`)                           |
 
 Intel-based macOS is not supported by v2. v1 runs on Linux and macOS on any
-architecture where its tool dependencies are available.
+architecture where its tool dependencies are available. On a platform not
+listed above, an installation without `--version` that resolves to v2 or later
+fails with an error naming the newest stable v1 release; install that release
+with `--version`.
 
 Windows is not supported.
 

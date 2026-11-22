@@ -7,6 +7,10 @@ REPO_NAME="oqtopus-cli"
 DEFAULT_BIN_DIR="$HOME/.local/bin"
 VERSION=""
 BIN_DIR="$DEFAULT_BIN_DIR"
+# Remote tags, fetched only when the version is resolved implicitly.
+TAGS=""
+TARGET_BIN=""
+TARGET_TMP=""
 
 log() {
   printf '%s\n' "$*"
@@ -67,6 +71,11 @@ cleanup() {
   if [ "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
+  # The staging file lives next to the target, on PATH, so an interrupted
+  # install must not leave it behind.
+  if [ "$TARGET_TMP" ]; then
+    rm -f "$TARGET_TMP" || true
+  fi
 }
 
 parse_args() {
@@ -93,12 +102,14 @@ parse_args() {
   done
 }
 
+# Prints the newest stable vX.Y.Z tag, restricted to major version $2 when given.
 latest_version_from_tags() {
   tags=$1
+  wanted_major=${2:-}
 
   latest=$(
     printf '%s\n' "$tags" |
-      awk '
+      awk -v wanted_major="$wanted_major" '
         /^v[0-9]+\.[0-9]+\.[0-9]+$/ {
           version = substr($0, 2)
           n = split(version, parts, ".")
@@ -108,6 +119,9 @@ latest_version_from_tags() {
           major = parts[1] + 0
           minor = parts[2] + 0
           patch = parts[3] + 0
+          if (wanted_major != "" && major != wanted_major + 0) {
+              next
+          }
           if (!found ||
               major > best_major ||
               (major == best_major && minor > best_minor) ||
@@ -161,13 +175,13 @@ fetch_remote_tags() {
   printf '%s\n' "$tags"
 }
 
+# Sets VERSION and TAGS. Runs in the main shell, not a command substitution,
+# so TAGS stays available to later error messages.
 resolve_latest_version() {
-  tags_url=$(remote_refs_url)
-
   progress "Resolving latest OQTOPUS CLI version..."
-  tags=$(fetch_remote_tags) || die "failed to query GitHub tags API: $tags_url"
+  TAGS=$(fetch_remote_tags) || die "failed to query GitHub tags API: $(remote_refs_url)"
 
-  latest_version_from_tags "$tags" || die "could not resolve the latest stable version from GitHub tags."
+  VERSION=$(latest_version_from_tags "$TAGS") || die "could not resolve the latest stable version from GitHub tags."
 }
 
 # v1 releases ship the CLI as a shell script inside the source archive; every
@@ -188,20 +202,20 @@ prepare_install_target() {
   [ -d "$BIN_DIR" ] || die "target path is not a directory: $BIN_DIR"
   [ -w "$BIN_DIR" ] || die "target directory is not writable: $BIN_DIR"
 
-  target_bin="$BIN_DIR/oqtopus"
-  [ ! -d "$target_bin" ] || die "target executable path is a directory: $target_bin"
-  target_tmp="$target_bin.tmp.$$"
+  [ ! -d "$TARGET_BIN" ] || die "target executable path is a directory: $TARGET_BIN"
+  # Assigned only once the staging file is about to be written, so cleanup
+  # never removes a file this run did not create.
+  TARGET_TMP="$TARGET_BIN.tmp.$$"
 }
 
 # Renaming the staged file over the target replaces it even while an older
 # oqtopus is running, where writing into the running executable would fail on
 # Linux (or corrupt a running v1 script).
 commit_install_target() {
-  if ! chmod +x "$target_tmp" || ! mv -f "$target_tmp" "$target_bin"; then
-    rm -f "$target_tmp" || true
-    die "failed to install oqtopus to $target_bin."
+  if ! chmod +x "$TARGET_TMP" || ! mv -f "$TARGET_TMP" "$TARGET_BIN"; then
+    rm -f "$TARGET_TMP" || true
+    die "failed to install oqtopus to $TARGET_BIN."
   fi
-  printf '%s\n' "$target_bin"
 }
 
 download_archive() {
@@ -236,11 +250,11 @@ install_legacy_script() {
   source_bin=$1
   prepare_install_target
 
-  if ! sed "s|^CLI_VERSION=.*|CLI_VERSION=\"\${OQTOPUS_CLI_VERSION:-$VERSION}\"|" "$source_bin" > "$target_tmp"; then
-    warn "could not embed installed version into $target_bin"
-    if ! cp "$source_bin" "$target_tmp"; then
-      rm -f "$target_tmp" || true
-      die "failed to install oqtopus to $target_bin."
+  if ! sed "s|^CLI_VERSION=.*|CLI_VERSION=\"\${OQTOPUS_CLI_VERSION:-$VERSION}\"|" "$source_bin" > "$TARGET_TMP"; then
+    warn "could not embed installed version into $TARGET_BIN"
+    if ! cp "$source_bin" "$TARGET_TMP"; then
+      rm -f "$TARGET_TMP" || true
+      die "failed to install oqtopus to $TARGET_BIN."
     fi
   fi
 
@@ -331,8 +345,19 @@ verify_release_archive() {
   [ "$actual" = "$expected" ] || die "checksum mismatch for $archive_name."
 }
 
+# A platform without a v2 binary can still run the v1 shell-script CLI. When the
+# version was resolved implicitly, the user did not ask for v2, so the message
+# names the newest v1 release to install instead.
+missing_binary_message() {
+  message="no prebuilt binary is published for $(uname -s) $(uname -m)."
+  if [ "$TAGS" ] && legacy=$(latest_version_from_tags "$TAGS" 1); then
+    message="$message Install the v1 shell-script CLI with --version $legacy."
+  fi
+  printf '%s\n' "$message"
+}
+
 install_release_binary() {
-  target=$(release_target) || die "no prebuilt binary is published for $(uname -s) $(uname -m)."
+  target=$(release_target) || die "$(missing_binary_message)"
   package="oqtopus-$VERSION-$target"
   archive_name="$package.tar.gz"
   archive_path="$TMP_DIR/$archive_name"
@@ -352,9 +377,9 @@ install_release_binary() {
   [ -f "$source_bin" ] || die "$package/oqtopus was not found in $archive_name."
 
   prepare_install_target
-  if ! cp "$source_bin" "$target_tmp"; then
-    rm -f "$target_tmp" || true
-    die "failed to install oqtopus to $target_bin."
+  if ! cp "$source_bin" "$TARGET_TMP"; then
+    rm -f "$TARGET_TMP" || true
+    die "failed to install oqtopus to $TARGET_BIN."
   fi
 
   commit_install_target
@@ -420,6 +445,7 @@ install_completions() {
 main() {
   parse_args "$@"
   BIN_DIR=$(expand_path "$BIN_DIR")
+  TARGET_BIN="$BIN_DIR/oqtopus"
 
   case "$(uname -s 2>/dev/null || printf unknown)" in
     Linux|Darwin)
@@ -441,25 +467,33 @@ main() {
   require_command dirname
 
   TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oqtopus-install.XXXXXX") || die "failed to create temporary directory."
-  trap cleanup EXIT HUP INT TERM
+  # A signal must stop the install, not just clean up after it: the handlers
+  # exit, which also runs cleanup through the EXIT trap.
+  trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   if [ -z "$VERSION" ]; then
-    VERSION=$(resolve_latest_version)
+    resolve_latest_version
   fi
 
+  # The install runs in this shell, not a command substitution, so a signal
+  # delivered to the installer is handled before the staged executable is
+  # renamed over the target.
   if is_legacy_version "$VERSION"; then
-    installed_bin=$(install_legacy)
+    install_legacy
   else
     if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
       die "'sha256sum' or 'shasum' is required to verify the download."
     fi
-    installed_bin=$(install_release_binary)
+    install_release_binary
   fi
 
   log "Installed oqtopus $VERSION"
-  log "Binary: $installed_bin"
+  log "Binary: $TARGET_BIN"
 
-  install_completions "$installed_bin"
+  install_completions "$TARGET_BIN"
 
   if ! path_contains_bin_dir; then
     warn "$BIN_DIR is not on PATH."
