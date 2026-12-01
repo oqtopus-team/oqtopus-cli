@@ -56,13 +56,10 @@ If the proxy port is omitted, it defaults to `1080`. Credentials embedded in the
 proxy URL are percent-decoded: `http://user:p%40ss@proxy.example.com:3128` uses
 the password `p@ss`. A literal `+` stays `+`.
 
-There is a known limitation in the HTTP library, ureq, when handling proxy
-credentials. Credentials that decode to `/`, `?`, or `#`, spaces, or non-ASCII
-characters cannot currently be used. SOCKS5 and SOCKS5h passwords containing
-`:` also fail. Settings that alter the decoded username or password are rejected
-rather than used with a different proxy address or altered credentials.
-HTTP and HTTPS proxy passwords may
-contain `:`, but HTTP Basic authentication cannot represent `:` in a username.
+Any character can be encoded this way, including `/`, `:`, and non-ASCII
+characters. HTTP and HTTPS proxies use HTTP Basic authentication, which cannot
+represent `:` in a username, so such a username is rejected; SOCKS5 and SOCKS5h
+proxies accept it.
 
 ```bash
 export https_proxy=http://proxy.example.com:3128
