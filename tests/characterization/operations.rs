@@ -459,3 +459,42 @@ fn empty_install_version_resolves_latest_for_every_template() {
         );
     }
 }
+
+#[test]
+fn failed_docker_build_reports_the_existing_message() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::Backend,
+        &[("engine_version", "v1.2.3")],
+    );
+    let release = context
+        .root()
+        .join("xdg-data/oqtopus/backend/releases/engine-v1.2.3");
+    for project in ["core", "combiner", "estimator", "mitigator"] {
+        fs::create_dir_all(release.join(project).join(".venv")).unwrap();
+    }
+    fs::create_dir_all(release.join("sse_runtime")).unwrap();
+    fs::write(release.join("sse_runtime/Dockerfile"), "FROM scratch\n").unwrap();
+    fs::create_dir_all(context.work_dir().join("config")).unwrap();
+    fs::write(
+        context.work_dir().join("config/.env"),
+        "SSE_CONTAINER_IMAGE='example/sse:1'\n",
+    )
+    .unwrap();
+    context.write_executable(
+        "docker",
+        b"#!/usr/bin/env bash\nprintf 'docker %s\\n' \"$1\"\necho 'docker: build failed' >&2\nexit 2\n",
+    );
+
+    let output = context.run_snapshot_subject(["backend", "build", "sse-runtime"]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "Building sse_runtime Docker image as example/sse:1\ndocker build\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "docker: build failed\nError: failed to build sse_runtime Docker image.\n"
+    );
+}

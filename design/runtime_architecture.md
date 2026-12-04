@@ -85,6 +85,7 @@ flowchart TB
         remote["remote<br/>HTTP and Git ref discovery"]
         archive["archive<br/>archive extraction"]
         progress["progress<br/>incremental notifications and flushing"]
+        process["process<br/>one-shot external programs"]
     end
     text["text<br/>final result and error rendering"]
     error["error<br/>command-level error aggregate"]
@@ -112,6 +113,9 @@ flowchart TB
     operations --> progress
     service --> progress
     domains --> progress
+    operations --> process
+    domains --> process
+    service --> process
     versions --> metadata
     versions --> remote
     init --> remote
@@ -151,7 +155,10 @@ Shared modules have concrete responsibilities:
 - `remote` and `archive`: network/ref discovery and archive extraction;
 - `text` and `progress`: result rendering and incremental notifications;
 - `error`: the command-level `Error` that aggregates module errors for `cli`,
-  and their hint lines (see [Error handling](error.md)).
+  and their hint lines (see [Error handling](error.md));
+- `process`: `PATH` lookup and one-shot external programs (`uv sync`,
+  `docker build`, `oqtopus-cloud-infra`), with `ChildError` telling apart a
+  missing program, a failed start, and an unsuccessful exit.
 
 Shared command outcome types and small argument helpers may live in a common
 module, but that module must not own domain orchestration. Final result data

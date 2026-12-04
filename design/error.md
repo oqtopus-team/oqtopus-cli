@@ -88,8 +88,13 @@ A shared module returns its own types, never `Error` or a domain type.
 
 `ChildError`, in a small `process` module, describes a one-shot external
 program that did not succeed: `NotFound { program }` (from `ensure_command`),
-`Spawn { program, cause }`, or `Status { program, status }`. `operations` and
-the domains use it for `uv sync`, `docker build`, and `oqtopus-cloud-infra`.
+`Spawn { name, program, cause }`, or `Status { name, program, status }`.
+`operations` and the domains use it for `uv sync`, `docker build`, and
+`oqtopus-cloud-infra`. `program` is the executable actually run and `name` is
+the caller's name for the run, because they differ when `oqtopus-cloud-infra`
+runs through `uv run`: a start failure names the executable that could not run
+(`failed to run uv`), an unsuccessful exit names what the user asked for
+(`oqtopus-cloud-infra start failed with exit status: 1`).
 
 ### Shared mechanisms return data
 

@@ -11,6 +11,7 @@
 
 use std::io;
 
+use crate::process::ChildError;
 use crate::progress::ProgressError;
 use crate::text::Report;
 
@@ -19,6 +20,9 @@ pub(crate) enum Error {
     /// A message from code not yet migrated to typed errors, rendered verbatim.
     #[error("{0}")]
     Legacy(String),
+    /// A one-shot external program was missing, could not start, or failed.
+    #[error(transparent)]
+    Child(#[from] ChildError),
     /// Writing or flushing progress output failed, for example because stdout was closed or
     /// its file system is full.
     #[error(transparent)]
@@ -43,7 +47,9 @@ impl Error {
     /// The lines a report prints after the message, each on its own line.
     pub(crate) fn hint(&self) -> Vec<String> {
         match self {
-            Error::Legacy(_) | Error::Progress(_) | Error::WriteResult { .. } => Vec::new(),
+            Error::Legacy(_) | Error::Child(_) | Error::Progress(_) | Error::WriteResult { .. } => {
+                Vec::new()
+            }
             #[cfg(test)]
             Error::Hinted { hint, .. } => hint.iter().map(|&line| line.to_owned()).collect(),
         }

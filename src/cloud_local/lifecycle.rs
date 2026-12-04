@@ -4,10 +4,11 @@ use crate::args::{is_help, single_target, validate_member};
 use crate::environment::{NamedEnvironment, validate_named_environment};
 use crate::error::{self, Error};
 use crate::lifecycle::{LifecycleKind, LifecycleOutcome, result_code, success, usage};
+use crate::process::{self, ensure_command};
 use crate::progress::Reporter;
 use crate::service::{
-    BackgroundOutput, ServiceCommand, StopStyle, ensure_command, ensure_project_environment,
-    start_process, stop_process,
+    BackgroundOutput, ServiceCommand, StopStyle, ensure_project_environment, start_process,
+    stop_process,
 };
 use crate::text::write_error;
 use std::io::Write;
@@ -151,19 +152,17 @@ fn run_database<W: Write>(
     action: &str,
     out: &mut W,
 ) -> Result<(), String> {
-    ensure_command("docker")?;
-    ensure_command("uv")?;
+    ensure_command("docker").map_err(error::legacy)?;
+    ensure_command("uv").map_err(error::legacy)?;
     let mut command = infra_command(environment, action)?;
-    let (before, after) = match action {
-        "start" => ("Starting db", "Started db"),
-        _ => ("Stopping db", "Stopped db"),
+    let (name, before, after) = match action {
+        "start" => ("oqtopus-cloud-infra start", "Starting db", "Started db"),
+        _ => ("oqtopus-cloud-infra stop", "Stopping db", "Stopped db"),
     };
     let mut progress = Reporter::new(out);
     // Flushed before the infra command inherits the stream.
     progress.line(before).map_err(error::legacy)?;
-    if !command.status().is_ok_and(|status| status.success()) {
-        return Err(format!("failed to {action} db."));
-    }
+    process::run(name, &mut command).map_err(|_| format!("failed to {action} db."))?;
     progress.line(after).map_err(error::legacy)
 }
 
