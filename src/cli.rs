@@ -71,6 +71,14 @@ pub(crate) enum Route {
     ManagerRestart,
 }
 
+/// Why an invocation selects no command.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RouteError {
+    /// The first word, `command`, names no command.
+    #[error("unknown command: {command}")]
+    UnknownCommand { command: String },
+}
+
 /// Selects the Rust implementation for a command-line invocation.
 pub(crate) fn route(args: &[String]) -> Route {
     // Only the two leading words select a route; the rest belongs to the command itself.
@@ -159,7 +167,10 @@ pub(crate) fn run(args: &[String]) -> i32 {
                     .map(|()| result.exit_code())
                     .map_err(write_failed("completion result"))
             }),
-        Route::UnknownCommand => Err(Error::from(format!("unknown command: {}", args[0]))),
+        Route::UnknownCommand => Err(RouteError::UnknownCommand {
+            command: args[0].clone(),
+        }
+        .into()),
         Route::BackendHelp => text::write_backend_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
             .map_err(write_failed("backend help")),
@@ -254,9 +265,10 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Route::ManagerHelp => text::write_manager_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
             .map_err(write_failed("manager help")),
-        Route::ManagerUnknown => Err(Error::from(ManagerError::UnknownCommand {
+        Route::ManagerUnknown => Err(ManagerError::UnknownCommand {
             command: args[1].clone(),
-        })),
+        }
+        .into()),
         Route::ManagerInfo => manager_info(command_args).and_then(|info| {
             text::write_manager_info(&mut io::stdout().lock(), &info)
                 .map(|()| EXIT_SUCCESS)
@@ -292,6 +304,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
     match outcome {
         Ok(code) => code,
         Err(error) => {
+            // Nothing is left to report a failure to write this report to.
             let _ = text::write_error(&mut io::stderr().lock(), &error);
             EXIT_FAILURE
         }

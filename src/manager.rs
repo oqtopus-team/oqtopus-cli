@@ -14,7 +14,7 @@ pub(crate) use versions::manager_versions;
 
 use crate::environment::validate_environment;
 use crate::error::Error;
-use crate::service::{ServiceStatus, StartError, StopError, running_pid};
+use crate::service::{ProjectEnvironmentError, ServiceStatus, StartError, StopError, running_pid};
 
 /// A manager command failed in a way the manager words itself.
 ///
@@ -38,10 +38,12 @@ pub(crate) enum ManagerError {
     #[error("cannot start manager. Installed release directory not found: {}", project.display())]
     ProjectNotFound { project: PathBuf },
     /// The installed manager has no Python environment to run in.
-    ///
-    /// `detail` is the message of the shared check, which does not report a typed error yet.
-    #[error("cannot start manager. {detail}")]
-    ProjectEnvironmentNotFound { project: PathBuf, detail: String },
+    #[error("cannot start manager. {cause}")]
+    ProjectEnvironmentNotFound {
+        project: PathBuf,
+        #[source]
+        cause: ProjectEnvironmentError,
+    },
     /// The background manager exited right after it was spawned.
     #[error("failed to start manager. The process exited immediately.")]
     ExitedImmediately {
