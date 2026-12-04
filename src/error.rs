@@ -12,6 +12,7 @@
 use std::io;
 
 use crate::environment::EnvironmentError;
+use crate::init::InitError;
 use crate::metadata::ReadMetadataError;
 use crate::process::ChildError;
 use crate::progress::ProgressError;
@@ -46,6 +47,9 @@ pub(crate) enum Error {
     /// A component's versions could not be discovered.
     #[error(transparent)]
     Versions(#[from] VersionsError),
+    /// `oqtopus init` could not create the environment.
+    #[error(transparent)]
+    Init(#[from] InitError),
 }
 
 impl Error {
@@ -64,6 +68,11 @@ impl Error {
                 format!("environment_root = {environment_root}"),
                 format!("current          = {}", current.display()),
             ],
+            Error::Init(InitError::InvalidEnvironmentName { .. }) => vec![
+                "env_name must match: ^[a-z0-9][a-z0-9_.-]*$".to_owned(),
+                "Use lowercase letters, digits, '.', '_' or '-', and start with a letter or digit."
+                    .to_owned(),
+            ],
             Error::Legacy(_)
             | Error::WriteResult { .. }
             | Error::Environment(
@@ -72,6 +81,26 @@ impl Error {
                 | EnvironmentError::MissingKey { .. }
                 | EnvironmentError::TemplateMismatch { .. }
                 | EnvironmentError::ResolveCurrentDirectory { .. },
+            )
+            | Error::Init(
+                InitError::TargetExists { .. }
+                | InitError::UnknownTemplate { .. }
+                | InitError::CreateEnvironmentDirectory { .. }
+                | InitError::ResolveEnvironmentDirectory { .. }
+                | InitError::DownloadTemplate { .. }
+                | InitError::CreateTemporaryDirectory { .. }
+                | InitError::ExtractTemplate { .. }
+                | InitError::TemplateNotFound { .. }
+                | InitError::UnsafeTemplateLink { .. }
+                | InitError::CopyTemplate { .. }
+                | InitError::ReadBackendEnvironment { .. }
+                | InitError::RenderBackendEnvironment { .. }
+                | InitError::CreateRuntimeDirectory { .. }
+                | InitError::HomeNotSet
+                | InitError::ReadSystemTime { .. }
+                | InitError::SystemTimeOutOfRange { .. }
+                | InitError::ConvertSystemTime { .. }
+                | InitError::WriteMetadata { .. },
             )
             | Error::ReadMetadata(_)
             | Error::Child(_)
