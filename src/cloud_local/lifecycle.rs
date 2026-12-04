@@ -2,7 +2,7 @@
 
 use crate::args::{is_help, single_target, validate_member};
 use crate::environment::{NamedEnvironment, validate_named_environment};
-use crate::error::{self, Error};
+use crate::error::Error;
 use crate::lifecycle::{
     LifecycleKind, LifecycleOutcome, result_code, success, usage, write_already_running,
 };
@@ -10,12 +10,15 @@ use crate::process::{self, ensure_command};
 use crate::progress::{ProgressError, Reporter};
 use crate::service::{
     BackgroundOutput, ServiceCommand, StartError, StartMode, StartPreparation, StopError,
-    StopOutcome, ensure_project_environment, prepare_start, stop_process,
+    StopOutcome, prepare_start, stop_process,
 };
 use crate::text::write_error;
 use std::io::Write;
 
-use super::{DATABASE, SERVICES, infra_command, require_cloud_directory, require_cloud_entry};
+use super::{
+    CloudLocalError, DATABASE, SERVICES, infra_command, require_cloud_directory,
+    require_cloud_entry, require_project_environment,
+};
 
 // Startup follows the same domain inventory used by status. Shutdown reverses dependencies.
 const STOP_ORDER: [&str; 6] = ["user", "provider", "admin", "user_signup", "worker", "db"];
@@ -24,7 +27,7 @@ pub(crate) fn cloud_local_start<W: Write, E: Write>(
     args: &[String],
     out: &mut W,
     _err: &mut E,
-) -> Result<LifecycleOutcome, String> {
+) -> Result<LifecycleOutcome, Error> {
     if is_help(args) {
         return Ok(usage(LifecycleKind::CloudLocalStart, 0));
     }
@@ -36,7 +39,7 @@ pub(crate) fn cloud_local_start<W: Write, E: Write>(
     let foreground = args.get(1).is_some_and(|arg| arg == "--foreground");
     if target == "all" {
         if foreground {
-            return Err("--foreground is not supported for 'all'.".into());
+            return Err(CloudLocalError::ForegroundAll.into());
         }
         for service in SERVICES {
             start_cloud_service(&environment, service, false, out)?;
@@ -53,7 +56,7 @@ pub(crate) fn cloud_local_stop<W: Write, E: Write>(
     args: &[String],
     out: &mut W,
     err: &mut E,
-) -> Result<LifecycleOutcome, String> {
+) -> Result<LifecycleOutcome, Error> {
     if is_help(args) {
         return Ok(usage(LifecycleKind::CloudLocalStop, 0));
     }
@@ -66,7 +69,7 @@ pub(crate) fn cloud_local_stop<W: Write, E: Write>(
         return Ok(result_code(failed as i32));
     }
     let service = validate_member(target, &SERVICES)?;
-    stop_cloud_service(&environment, service, out).map_err(error::legacy)?;
+    stop_cloud_service(&environment, service, out)?;
     Ok(success())
 }
 
@@ -74,7 +77,7 @@ pub(crate) fn cloud_local_restart<W: Write, E: Write>(
     args: &[String],
     out: &mut W,
     err: &mut E,
-) -> Result<LifecycleOutcome, String> {
+) -> Result<LifecycleOutcome, Error> {
     if is_help(args) {
         return Ok(usage(LifecycleKind::CloudLocalRestart, 0));
     }
@@ -91,32 +94,21 @@ pub(crate) fn cloud_local_restart<W: Write, E: Write>(
         }
     } else {
         let service = validate_member(target, &SERVICES)?;
-        stop_cloud_service(&environment, service, out).map_err(error::legacy)?;
+        stop_cloud_service(&environment, service, out)?;
         start_cloud_service(&environment, service, false, out)?;
     }
     Ok(success())
 }
 
-/// Starting a cloud-local service failed in a way cloud-local words itself.
-#[derive(Debug, thiserror::Error)]
-enum CloudLocalStartError {
-    #[error("failed to start '{service}'. The process exited immediately.")]
-    ExitedImmediately {
-        service: &'static str,
-        #[source]
-        cause: StartError,
-    },
-}
-
-/// Words a shared start failure of `service` for cloud-local.
-fn start_failure(service: &'static str, error: StartError) -> String {
+/// Words a shared start failure of `service` for cloud-local; the others pass through unchanged.
+fn start_failure(service: &'static str, error: StartError) -> Error {
     match error {
-        error @ StartError::ExitedImmediately { .. } => CloudLocalStartError::ExitedImmediately {
+        error @ StartError::ExitedImmediately { .. } => CloudLocalError::ExitedImmediately {
             service,
             cause: error,
         }
-        .to_string(),
-        error => error::legacy(Error::Start(error)),
+        .into(),
+        error => Error::Start(error),
     }
 }
 
@@ -126,7 +118,7 @@ fn start_cloud_service<W: Write>(
     service: &'static str,
     foreground: bool,
     out: &mut W,
-) -> Result<i32, String> {
+) -> Result<i32, Error> {
     if service == DATABASE {
         return run_database(environment, "start", out).map(|()| 0);
     }
@@ -134,7 +126,7 @@ fn start_cloud_service<W: Write>(
     let pending =
         match prepare_start(root, service).map_err(|error| start_failure(service, error))? {
             StartPreparation::AlreadyRunning { pid } => {
-                write_already_running(out, service, pid).map_err(error::legacy)?;
+                write_already_running(out, service, pid)?;
                 return Ok(0);
             }
             StartPreparation::Ready(pending) => pending,
@@ -153,23 +145,25 @@ fn start_cloud_service<W: Write>(
     Ok(outcome.exit_code())
 }
 
-fn cloud_command(environment: &NamedEnvironment, service: &str) -> Result<ServiceCommand, String> {
+fn cloud_command(
+    environment: &NamedEnvironment,
+    service: &'static str,
+) -> Result<ServiceCommand, CloudLocalError> {
     let cloud = require_cloud_directory(&environment.environment, service, "start")?;
     if !cloud.is_dir() {
-        return Err(format!(
-            "cannot start '{service}': cloud directory not found: {}",
-            cloud.display()
-        ));
+        return Err(CloudLocalError::CloudDirectoryNotFound {
+            service,
+            path: cloud,
+        });
     }
-    ensure_project_environment(&cloud)
-        .map_err(|error| format!("cannot start '{service}': {error}"))?;
+    require_project_environment(&cloud, service, "start")?;
     let entry = match service {
         "user" => "oqtopus-cloud-user-api",
         "provider" => "oqtopus-cloud-provider-api",
         "admin" => "oqtopus-cloud-admin-api",
         "user_signup" => "oqtopus-cloud-user-signup-api",
         "worker" => "oqtopus-cloud-worker",
-        _ => return Err(format!("unknown service: {service}")),
+        _ => return Err(CloudLocalError::UnknownService { service }),
     };
     require_cloud_entry(&cloud, entry, service, "start")?;
     Ok(ServiceCommand::uv_run(vec![
@@ -183,11 +177,11 @@ fn cloud_command(environment: &NamedEnvironment, service: &str) -> Result<Servic
 /// Delegates database and storage lifecycle, including readiness and setup, to the cloud.
 fn run_database<W: Write>(
     environment: &NamedEnvironment,
-    action: &str,
+    action: &'static str,
     out: &mut W,
-) -> Result<(), String> {
-    ensure_command("docker").map_err(error::legacy)?;
-    ensure_command("uv").map_err(error::legacy)?;
+) -> Result<(), Error> {
+    ensure_command("docker")?;
+    ensure_command("uv")?;
     let mut command = infra_command(environment, action)?;
     let (name, before, after) = match action {
         "start" => ("oqtopus-cloud-infra start", "Starting db", "Started db"),
@@ -195,40 +189,23 @@ fn run_database<W: Write>(
     };
     let mut progress = Reporter::new(out);
     // Flushed before the infra command inherits the stream.
-    progress.line(before).map_err(error::legacy)?;
-    process::run(name, &mut command).map_err(|_| format!("failed to {action} db."))?;
-    progress.line(after).map_err(error::legacy)
-}
-
-/// Stopping a cloud-local service failed in a way cloud-local words itself.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum CloudLocalStopError {
-    #[error("failed to send TERM to {service} (PID {pid}).")]
-    Signal {
-        service: &'static str,
-        pid: u32,
-        #[source]
-        cause: StopError,
-    },
-    #[error("{service} (PID {pid}) did not stop within 5 seconds.")]
-    Timeout {
-        service: &'static str,
-        pid: u32,
-        #[source]
-        cause: StopError,
-    },
+    progress.line(before)?;
+    process::run(name, &mut command)
+        .map_err(|cause| CloudLocalError::Database { action, cause })?;
+    progress.line(after)?;
+    Ok(())
 }
 
 /// Words a shared stop failure for cloud-local; the others pass through unchanged.
 fn stop_failure(error: StopError) -> Error {
     match error {
-        StopError::Signal { service, pid, .. } => CloudLocalStopError::Signal {
+        StopError::Signal { service, pid, .. } => CloudLocalError::StopSignal {
             service,
             pid,
             cause: error,
         }
         .into(),
-        StopError::Timeout { service, pid, .. } => CloudLocalStopError::Timeout {
+        StopError::Timeout { service, pid, .. } => CloudLocalError::StopTimeout {
             service,
             pid,
             cause: error,
@@ -245,7 +222,7 @@ fn stop_cloud_service<W: Write>(
     out: &mut W,
 ) -> Result<(), Error> {
     if service == DATABASE {
-        return run_database(environment, "stop", out).map_err(Error::Legacy);
+        return run_database(environment, "stop", out);
     }
     let outcome = stop_process(&environment.environment.root, service).map_err(stop_failure)?;
     write_stop_outcome(out, service, outcome)?;
@@ -295,6 +272,7 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::*;
+    use crate::process::ChildError;
 
     fn exited_immediately(service: &'static str) -> StartError {
         StartError::ExitedImmediately {
@@ -305,11 +283,16 @@ mod tests {
 
     #[test]
     fn an_immediate_exit_is_worded_by_cloud_local_and_keeps_its_cause() {
-        let error = CloudLocalStartError::ExitedImmediately {
-            service: "worker",
-            cause: exited_immediately("worker"),
-        };
+        let error = start_failure("worker", exited_immediately("worker"));
 
+        assert!(matches!(
+            error,
+            Error::CloudLocal(CloudLocalError::ExitedImmediately {
+                service: "worker",
+                ..
+            })
+        ));
+        // The aggregate variant is transparent, so its source is the domain error's cause.
         assert!(matches!(
             error
                 .source()
@@ -320,8 +303,8 @@ mod tests {
             })
         ));
         assert_eq!(
-            start_failure("worker", exited_immediately("worker")),
-            "failed to start 'worker'. The process exited immediately."
+            reported(&error),
+            "Error: failed to start 'worker'. The process exited immediately.\n"
         );
     }
 
@@ -331,9 +314,85 @@ mod tests {
             service: "worker",
             owner: None,
         };
-        let expected = busy.to_string();
+        let expected = format!("Error: {busy}\n");
 
-        assert_eq!(start_failure("worker", busy), expected);
+        let error = start_failure("worker", busy);
+
+        assert!(matches!(
+            error,
+            Error::Start(StartError::Busy {
+                service: "worker",
+                ..
+            })
+        ));
+        assert_eq!(reported(&error), expected);
+    }
+
+    #[test]
+    fn a_bound_cloud_that_is_missing_is_reported_with_its_directory() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let environment = NamedEnvironment {
+            environment: crate::environment::Environment {
+                metadata: "cloud_local_cloud_version=v1.8.0\n".to_owned(),
+                root: root.path().join("env"),
+                install_root: root.path().join("releases"),
+            },
+            name: "test".to_owned(),
+        };
+
+        let error = cloud_command(&environment, "worker").err();
+
+        assert!(matches!(
+            &error,
+            Some(CloudLocalError::CloudDirectoryNotFound { service: "worker", path })
+                if *path == root.path().join("releases/cloud-v1.8.0")
+        ));
+    }
+
+    #[test]
+    fn a_service_without_an_entry_point_is_unknown() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let cloud = root.path().join("releases/cloud-v1.8.0");
+        std::fs::create_dir_all(cloud.join(".venv")).expect("create cloud fixture");
+        let environment = NamedEnvironment {
+            environment: crate::environment::Environment {
+                metadata: "cloud_local_cloud_version=v1.8.0\n".to_owned(),
+                root: root.path().join("env"),
+                install_root: root.path().join("releases"),
+            },
+            name: "test".to_owned(),
+        };
+
+        let error = cloud_command(&environment, DATABASE).err();
+
+        assert!(matches!(
+            error,
+            Some(CloudLocalError::UnknownService { service: "db" })
+        ));
+    }
+
+    #[test]
+    fn a_failed_infra_command_is_worded_by_cloud_local_and_keeps_its_cause() {
+        let error = Error::from(CloudLocalError::Database {
+            action: "stop",
+            cause: ChildError::Status {
+                name: "oqtopus-cloud-infra stop",
+                program: "uv".into(),
+                status: ExitStatus::from_raw(7 << 8),
+            },
+        });
+
+        assert!(matches!(
+            error,
+            Error::CloudLocal(CloudLocalError::Database { action: "stop", .. })
+        ));
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<ChildError>()),
+            Some(ChildError::Status { status, .. }) if status.code() == Some(7)
+        ));
+        assert_eq!(reported(&error), "Error: failed to stop db.\n");
     }
 
     fn signal_failure(service: &'static str) -> StopError {
@@ -370,7 +429,7 @@ mod tests {
         let signal = stop_failure(signal_failure("worker"));
         assert!(matches!(
             signal,
-            Error::CloudLocalStop(CloudLocalStopError::Signal {
+            Error::CloudLocal(CloudLocalError::StopSignal {
                 service: "worker",
                 pid: 123,
                 ..
@@ -390,7 +449,7 @@ mod tests {
         let timeout = stop_failure(timeout("worker"));
         assert!(matches!(
             timeout,
-            Error::CloudLocalStop(CloudLocalStopError::Timeout {
+            Error::CloudLocal(CloudLocalError::StopTimeout {
                 service: "worker",
                 pid: 123,
                 ..
