@@ -6,7 +6,7 @@ mod operations;
 mod services;
 mod versions;
 
-pub(crate) use lifecycle::{backend_restart, backend_start, backend_stop};
+pub(crate) use lifecycle::{BackendStopError, backend_restart, backend_start, backend_stop};
 pub(crate) use operations::{backend_build, backend_install, backend_uninstall, backend_update};
 pub(crate) use versions::backend_versions;
 
