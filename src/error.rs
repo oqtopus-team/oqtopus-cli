@@ -16,6 +16,7 @@ use crate::metadata::ReadMetadataError;
 use crate::process::ChildError;
 use crate::progress::ProgressError;
 use crate::text::Report;
+use crate::versions::VersionsError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -42,6 +43,9 @@ pub(crate) enum Error {
     /// `.metadata` could not be read as text outside environment validation.
     #[error(transparent)]
     ReadMetadata(#[from] ReadMetadataError),
+    /// A component's versions could not be discovered.
+    #[error(transparent)]
+    Versions(#[from] VersionsError),
 }
 
 impl Error {
@@ -71,7 +75,8 @@ impl Error {
             )
             | Error::ReadMetadata(_)
             | Error::Child(_)
-            | Error::Progress(_) => Vec::new(),
+            | Error::Progress(_)
+            | Error::Versions(_) => Vec::new(),
         }
     }
 }

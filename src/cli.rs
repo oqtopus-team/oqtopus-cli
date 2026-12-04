@@ -189,13 +189,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
                     .map(|()| status.exit_code())
                     .map_err(write_failed("backend device status"))
             }),
-        Route::BackendVersions => backend_versions(command_args)
-            .map_err(Error::from)
-            .and_then(|result| {
-                text::write_versions(&mut io::stdout().lock(), &result)
-                    .map(|()| result.exit_code())
-                    .map_err(write_failed("backend versions"))
-            }),
+        Route::BackendVersions => backend_versions(command_args).and_then(|result| {
+            text::write_versions(&mut io::stdout().lock(), &result)
+                .map(|()| result.exit_code())
+                .map_err(write_failed("backend versions"))
+        }),
         Route::BackendInstall => operation_stdout(
             |out| backend_install(command_args, out),
             "backend install result",
@@ -238,13 +236,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
                     .map(|()| EXIT_SUCCESS)
                     .map_err(write_failed("cloud-local status"))
             }),
-        Route::CloudLocalVersions => cloud_local_versions(command_args)
-            .map_err(Error::from)
-            .and_then(|result| {
-                text::write_versions(&mut io::stdout().lock(), &result)
-                    .map(|()| result.exit_code())
-                    .map_err(write_failed("cloud-local versions"))
-            }),
+        Route::CloudLocalVersions => cloud_local_versions(command_args).and_then(|result| {
+            text::write_versions(&mut io::stdout().lock(), &result)
+                .map(|()| result.exit_code())
+                .map_err(write_failed("cloud-local versions"))
+        }),
         Route::CloudLocalInstall => operation_stdout(
             |out| cloud_local_install(command_args, out),
             "cloud-local install result",
@@ -286,13 +282,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
                         .map_err(write_failed("manager status"))
                 })
         }
-        Route::ManagerVersions => manager_versions(command_args)
-            .map_err(Error::from)
-            .and_then(|result| {
-                text::write_versions(&mut io::stdout().lock(), &result)
-                    .map(|()| result.exit_code())
-                    .map_err(write_failed("manager versions"))
-            }),
+        Route::ManagerVersions => manager_versions(command_args).and_then(|result| {
+            text::write_versions(&mut io::stdout().lock(), &result)
+                .map(|()| result.exit_code())
+                .map_err(write_failed("manager versions"))
+        }),
         Route::ManagerInstall => operation_stdout(
             |out| manager_install(command_args, out),
             "manager install result",
