@@ -16,8 +16,8 @@ use crate::completion::completion;
 use crate::error::Error;
 use crate::init::init;
 use crate::manager::{
-    manager_info, manager_install, manager_restart, manager_start, manager_status, manager_stop,
-    manager_uninstall, manager_update, manager_versions,
+    ManagerError, manager_info, manager_install, manager_restart, manager_start, manager_status,
+    manager_stop, manager_uninstall, manager_update, manager_versions,
 };
 use crate::text;
 use crate::version::version_info;
@@ -254,23 +254,19 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Route::ManagerHelp => text::write_manager_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
             .map_err(write_failed("manager help")),
-        Route::ManagerUnknown => Err(Error::from(format!("unknown manager command: {}", args[1]))),
-        Route::ManagerInfo => manager_info(command_args)
-            .map_err(Error::from)
-            .and_then(|info| {
-                text::write_manager_info(&mut io::stdout().lock(), &info)
-                    .map(|()| EXIT_SUCCESS)
-                    .map_err(write_failed("manager info"))
-            }),
-        Route::ManagerStatus => {
-            manager_status(command_args)
-                .map_err(Error::from)
-                .and_then(|status| {
-                    text::write_manager_status(&mut io::stdout().lock(), &status)
-                        .map(|()| EXIT_SUCCESS)
-                        .map_err(write_failed("manager status"))
-                })
-        }
+        Route::ManagerUnknown => Err(Error::from(ManagerError::UnknownCommand {
+            command: args[1].clone(),
+        })),
+        Route::ManagerInfo => manager_info(command_args).and_then(|info| {
+            text::write_manager_info(&mut io::stdout().lock(), &info)
+                .map(|()| EXIT_SUCCESS)
+                .map_err(write_failed("manager info"))
+        }),
+        Route::ManagerStatus => manager_status(command_args).and_then(|status| {
+            text::write_manager_status(&mut io::stdout().lock(), &status)
+                .map(|()| EXIT_SUCCESS)
+                .map_err(write_failed("manager status"))
+        }),
         Route::ManagerVersions => manager_versions(command_args).and_then(|result| {
             text::write_versions(&mut io::stdout().lock(), &result)
                 .map(|()| result.exit_code())
