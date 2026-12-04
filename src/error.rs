@@ -11,7 +11,7 @@
 
 use std::io;
 
-use crate::backend::BackendStopError;
+use crate::backend::BackendError;
 use crate::cloud_local::CloudLocalStopError;
 use crate::environment::EnvironmentError;
 use crate::init::InitError;
@@ -67,9 +67,9 @@ pub(crate) enum Error {
     /// through.
     #[error(transparent)]
     Stop(StopError),
-    /// Stopping a backend service failed in a way backend words itself.
+    /// A backend command failed in a way the backend domain words itself.
     #[error(transparent)]
-    BackendStop(#[from] BackendStopError),
+    Backend(#[from] BackendError),
     /// Stopping a cloud-local service failed in a way cloud-local words itself.
     #[error(transparent)]
     CloudLocalStop(#[from] CloudLocalStopError),
@@ -138,7 +138,7 @@ impl Error {
             | Error::Operation(_)
             | Error::Start(_)
             | Error::Stop(_)
-            | Error::BackendStop(_)
+            | Error::Backend(_)
             | Error::CloudLocalStop(_)
             | Error::ManagerStop(_) => Vec::new(),
         }
