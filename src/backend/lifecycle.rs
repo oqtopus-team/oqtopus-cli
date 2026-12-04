@@ -9,9 +9,10 @@ use crate::lifecycle::{
     LifecycleKind, LifecycleOutcome, result_code, success, usage, write_already_running,
 };
 use crate::metadata::metadata_get;
+use crate::progress::{ProgressError, Reporter};
 use crate::service::{
-    BackgroundOutput, ServiceCommand, StartError, StartMode, StartPreparation, StopStyle,
-    ensure_project_environment, prepare_start, stop_process,
+    BackgroundOutput, ServiceCommand, StartError, StartMode, StartPreparation, StopError,
+    StopOutcome, ensure_project_environment, prepare_start, stop_process,
 };
 use crate::text::write_error;
 
@@ -58,7 +59,7 @@ pub(crate) fn backend_stop<W: Write, E: Write>(
     if target == "all" {
         Ok(result_code(stop_all(&environment, out, err) as i32))
     } else {
-        stop_backend_service(&environment, target.parse()?, out)?;
+        stop_backend_service(&environment, target.parse()?, out).map_err(error::legacy)?;
         Ok(success())
     }
 }
@@ -105,7 +106,7 @@ fn restart_backend_service<W: Write>(
     service: BackendService,
     out: &mut W,
 ) -> Result<LifecycleOutcome, String> {
-    stop_backend_service(environment, service, out)?;
+    stop_backend_service(environment, service, out).map_err(error::legacy)?;
     start_backend_service(environment, service, false, out)?;
     Ok(success())
 }
@@ -219,19 +220,78 @@ fn backend_command(
     .with_config_env())
 }
 
+/// Stopping a backend service failed in a way backend words itself.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BackendStopError {
+    #[error("failed to stop '{service}'. Could not send TERM to PID {pid}.")]
+    Signal {
+        service: &'static str,
+        pid: u32,
+        #[source]
+        cause: StopError,
+    },
+    #[error(
+        "failed to stop '{service}'. The process did not exit within 5 seconds after TERM was sent."
+    )]
+    Timeout {
+        service: &'static str,
+        #[source]
+        cause: StopError,
+    },
+}
+
+/// Words a shared stop failure for backend; the others pass through unchanged.
+fn stop_failure(error: StopError) -> Error {
+    match error {
+        StopError::Signal { service, pid, .. } => BackendStopError::Signal {
+            service,
+            pid,
+            cause: error,
+        }
+        .into(),
+        StopError::Timeout { service, .. } => BackendStopError::Timeout {
+            service,
+            cause: error,
+        }
+        .into(),
+        error => Error::Stop(error),
+    }
+}
+
 fn stop_backend_service<W: Write>(
     environment: &Environment,
     service: BackendService,
     out: &mut W,
-) -> Result<(), String> {
-    stop_process(&environment.root, service.name(), StopStyle::Backend, out)
+) -> Result<(), Error> {
+    let name = service.name();
+    let outcome = stop_process(&environment.root, name).map_err(stop_failure)?;
+    write_stop_outcome(out, name, outcome)?;
+    Ok(())
 }
 
+/// Writes backend's line for a stop that succeeded, which never shows the PID.
+fn write_stop_outcome<W: Write>(
+    out: &mut W,
+    service: &str,
+    outcome: StopOutcome,
+) -> Result<(), ProgressError> {
+    let mut progress = Reporter::new(out);
+    match outcome {
+        StopOutcome::NotRunning => progress.line(format_args!("{service}: Stopped")),
+        StopOutcome::Stopped { .. } => progress.line(format_args!("Stopped {service}")),
+    }
+}
+
+/// Stops every service in reverse start order, reporting each failure on `err` and continuing.
+///
+/// Returns whether any service failed.
 fn stop_all<W: Write, E: Write>(environment: &Environment, out: &mut W, err: &mut E) -> bool {
     let mut failed = false;
     for service in BackendService::START_ORDER.into_iter().rev() {
         if let Err(error) = stop_backend_service(environment, service, out) {
-            let _ = write_error(err, &Error::from(error));
+            // A report that cannot be written has nowhere else to go; the exit status still says
+            // that a service failed.
+            let _ = write_error(err, &error);
             failed = true;
         }
     }
@@ -284,5 +344,105 @@ mod tests {
         let expected = busy.to_string();
 
         assert_eq!(start_failure("core", busy), expected);
+    }
+
+    fn signal_failure(service: &'static str) -> StopError {
+        StopError::Signal {
+            service,
+            pid: 123,
+            cause: std::io::Error::from_raw_os_error(libc::EPERM),
+        }
+    }
+
+    fn timeout(service: &'static str) -> StopError {
+        StopError::Timeout {
+            service,
+            pid: 123,
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    fn reported(error: &Error) -> String {
+        let mut out = Vec::new();
+        write_error(&mut out, error).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn written(service: &'static str, outcome: StopOutcome) -> String {
+        let mut out = Vec::new();
+        write_stop_outcome(&mut out, service, outcome).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn signal_and_timeout_failures_are_worded_by_the_domain_and_keep_their_cause() {
+        // The aggregate variant is transparent, so its source is the domain error's cause.
+        let signal = stop_failure(signal_failure("core"));
+        assert!(matches!(
+            signal,
+            Error::BackendStop(BackendStopError::Signal {
+                service: "core",
+                pid: 123,
+                ..
+            })
+        ));
+        assert_eq!(
+            reported(&signal),
+            "Error: failed to stop 'core'. Could not send TERM to PID 123.\n"
+        );
+        assert!(matches!(
+            signal
+                .source()
+                .and_then(|cause| cause.downcast_ref::<StopError>()),
+            Some(StopError::Signal { pid: 123, .. })
+        ));
+
+        let timeout = stop_failure(timeout("core"));
+        assert!(matches!(
+            timeout,
+            Error::BackendStop(BackendStopError::Timeout {
+                service: "core",
+                ..
+            })
+        ));
+        assert_eq!(
+            reported(&timeout),
+            "Error: failed to stop 'core'. The process did not exit within 5 seconds after TERM was sent.\n"
+        );
+        assert!(matches!(
+            timeout
+                .source()
+                .and_then(|cause| cause.downcast_ref::<StopError>()),
+            Some(StopError::Timeout { pid: 123, .. })
+        ));
+    }
+
+    #[test]
+    fn other_stop_failures_pass_through_unchanged() {
+        let error = stop_failure(StopError::RemovePidFile {
+            path: "pids/core.pid".into(),
+            cause: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        });
+
+        assert!(matches!(
+            error,
+            Error::Stop(StopError::RemovePidFile { .. })
+        ));
+        assert_eq!(
+            reported(&error),
+            format!(
+                "Error: failed to remove PID file: {}\n",
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+            )
+        );
+    }
+
+    #[test]
+    fn stop_outcomes_are_written_in_the_domain_wording() {
+        assert_eq!(written("core", StopOutcome::NotRunning), "core: Stopped\n");
+        assert_eq!(
+            written("core", StopOutcome::Stopped { pid: 123 }),
+            "Stopped core\n"
+        );
     }
 }
