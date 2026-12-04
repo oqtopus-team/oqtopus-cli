@@ -13,6 +13,7 @@ mod lifecycle;
 mod manager;
 mod metadata;
 mod operations;
+mod process;
 mod progress;
 mod remote;
 mod service;
@@ -23,7 +24,6 @@ mod version;
 mod versions;
 
 use std::env;
-use std::process;
 
 fn main() {
     // Rust ignores SIGPIPE by default. CLI pipelines expect the traditional Unix behavior: exit
@@ -44,11 +44,11 @@ fn main() {
                 &mut std::io::stderr().lock(),
                 &error::Error::from("command-line arguments must be valid UTF-8.".to_owned()),
             );
-            process::exit(1);
+            std::process::exit(1);
         }
     };
     let exit_code = cli::run(&args);
     if exit_code != 0 {
-        process::exit(exit_code);
+        std::process::exit(exit_code);
     }
 }
