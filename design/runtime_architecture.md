@@ -200,9 +200,9 @@ in migration decisions when they are needed to justify compatibility.
 
 ### Process-backed service startup
 
-This sequence follows [service::start_process](../src/service.rs), called by a
-domain's lifecycle module after environment validation. It covers one
-process-backed service; multi-service ordering remains in the domain. The
+This sequence follows [service::prepare_start and PendingStart::spawn](../src/service.rs),
+called by a domain's lifecycle module after environment validation. It covers
+one process-backed service; multi-service ordering remains in the domain. The
 cloud-local database delegates to `oqtopus-cloud-infra` and has a separate startup path.
 Arrows represent calls, file operations, and returned outcomes over time.
 
@@ -211,7 +211,7 @@ sequenceDiagram
     participant CLI as cli
     participant Domain as Domain lifecycle
     participant Env as environment
-    participant Service as service::start_process
+    participant Service as service
     participant OS as OS / environment files
     participant Child as Child process
 
@@ -219,19 +219,22 @@ sequenceDiagram
     Domain->>Env: Validate environment
     Env-->>Domain: Environment or error
     Note over Domain,Service: Continue only after successful validation and argument checks
-    Domain->>Service: Start service with command factory
+    Domain->>Service: prepare_start(root, inventory service name)
     Service->>OS: Acquire nonblocking flock on persistent start.guard
-    alt Lock unavailable or live legacy lock owner
-        Service-->>Domain: Startup error; no child spawned
-    else Lock acquired and legacy lock checked / recovered
+    alt Lock unavailable
+        Service-->>Domain: StartError::Busy; no child spawned
+    else Lock acquired
         Service->>OS: Inspect recorded service PID
         alt Service already running
             Service->>OS: Release startup lock
-            Service-->>Domain: Report skipped start; success
+            Service-->>Domain: AlreadyRunning { pid }
+            Domain->>Domain: Write skip line with that PID; success
         else No running service
             Service->>OS: Remove stale PID file, if present
-            Service->>Domain: Construct service command
-            Domain-->>Service: Program, arguments, environment
+            Service->>OS: Check that uv is on PATH
+            Service-->>Domain: Ready(PendingStart), holding the lock
+            Domain->>Domain: Construct service command
+            Domain->>Service: PendingStart::spawn(command, mode, output)
             Service->>OS: Load config/.env and configure standard streams
             Service->>Service: Flush pending progress
             Service->>OS: Open service PID file
@@ -241,21 +244,21 @@ sequenceDiagram
             Note over OS,Child: Close-on-exec closes child guard descriptor; parent retains lock
             alt Spawn / pre-exec / exec fails
                 Service->>OS: Remove PID file and release lock
-                Service-->>Domain: Startup error
+                Service-->>Domain: StartError::Spawn
             else Foreground service
                 Service->>OS: Release startup lock
                 Service->>Child: Wait for completion
                 Child-->>Service: Exit status
                 Service->>OS: Remove matching PID file
-                Service-->>Domain: Child exit code
+                Service-->>Domain: StartOutcome::Exited with the child's exit code
             else Background service
                 Service->>Child: Check for immediate exit after 200 ms
                 alt Child already exited
                     Service->>OS: Remove PID file and release lock
-                    Service-->>Domain: Startup error
+                    Service-->>Domain: StartError::ExitedImmediately, worded by the domain
                 else Child still running
                     Service->>OS: Release startup lock after progress output
-                    Service-->>Domain: Startup success
+                    Service-->>Domain: StartOutcome::Running
                 end
             end
         end
@@ -263,7 +266,12 @@ sequenceDiagram
     Domain-->>CLI: Lifecycle result or error
 ```
 
-Preparation failures also return an error and release the acquired lock. The
+Preparation failures, including a command the domain cannot build, also return
+an error and release the acquired lock: dropping a `PendingStart` releases it.
+Because the shared checks run before the domain builds its command, the first
+error reported does not depend on the domain. The lock is released before the
+"already running" line is written; this cannot start a service twice, because a
+contender that takes the lock then finds the same live PID and skips as well. The
 background check detects immediate process exit; it is not an application
 readiness probe. If the CLI is killed after spawning, the child still publishes
 its PID before exec. A later start either sees the live PID and skips startup,
