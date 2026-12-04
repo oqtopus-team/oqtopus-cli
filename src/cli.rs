@@ -311,12 +311,15 @@ pub(crate) fn run(args: &[String]) -> i32 {
     }
 }
 
-fn lifecycle_stdout(
+fn lifecycle_stdout<E>(
     command: impl FnOnce(
         &mut io::StdoutLock<'_>,
         &mut io::StderrLock<'_>,
-    ) -> Result<crate::lifecycle::LifecycleOutcome, String>,
-) -> Result<i32, Error> {
+    ) -> Result<crate::lifecycle::LifecycleOutcome, E>,
+) -> Result<i32, Error>
+where
+    Error: From<E>,
+{
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let result = command(&mut stdout, &mut stderr)?;
@@ -325,10 +328,13 @@ fn lifecycle_stdout(
         .map_err(write_failed("lifecycle result"))
 }
 
-fn operation_stdout(
-    command: impl FnOnce(&mut io::StdoutLock<'_>) -> Result<crate::operations::OperationOutcome, String>,
+fn operation_stdout<E>(
+    command: impl FnOnce(&mut io::StdoutLock<'_>) -> Result<crate::operations::OperationOutcome, E>,
     what: &'static str,
-) -> Result<i32, Error> {
+) -> Result<i32, Error>
+where
+    Error: From<E>,
+{
     let mut stdout = io::stdout().lock();
     let result = command(&mut stdout)?;
     text::write_operation(&mut stdout, &result)
