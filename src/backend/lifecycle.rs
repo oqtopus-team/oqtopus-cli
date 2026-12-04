@@ -182,11 +182,11 @@ fn backend_command(
     if !project.is_dir() {
         return Err(BackendError::ProjectNotFound { service, project });
     }
-    if let Err(detail) = ensure_project_environment(&project) {
+    if let Err(cause) = ensure_project_environment(&project) {
         return Err(BackendError::MissingProjectEnvironment {
             service,
             project,
-            detail,
+            cause,
         });
     }
     Ok(ServiceCommand::uv_run(vec![
@@ -276,6 +276,7 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::*;
+    use crate::service::ProjectEnvironmentError;
 
     fn exited_immediately(service: &'static str) -> StartError {
         StartError::ExitedImmediately {
@@ -392,6 +393,14 @@ mod tests {
                 project: path,
                 ..
             }) if *path == project
+        ));
+        assert!(matches!(
+            error
+                .as_ref()
+                .and_then(|error| error.source())
+                .and_then(|cause| cause.downcast_ref::<ProjectEnvironmentError>()),
+            Some(ProjectEnvironmentError::NotFound { environment })
+                if *environment == project.join(".venv")
         ));
         assert_eq!(
             error.map(|error| error.to_string()),

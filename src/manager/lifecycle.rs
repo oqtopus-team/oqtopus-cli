@@ -135,8 +135,8 @@ fn manager_command(environment: &Environment) -> Result<ServiceCommand, ManagerE
     if !project.is_dir() {
         return Err(ManagerError::ProjectNotFound { project });
     }
-    if let Err(detail) = ensure_project_environment(&project) {
-        return Err(ManagerError::ProjectEnvironmentNotFound { project, detail });
+    if let Err(cause) = ensure_project_environment(&project) {
+        return Err(ManagerError::ProjectEnvironmentNotFound { project, cause });
     }
     Ok(ServiceCommand::uv_run(vec![
         "--project".into(),
@@ -167,6 +167,7 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::*;
+    use crate::service::ProjectEnvironmentError;
     use crate::text::write_error;
 
     fn exited_immediately(service: &'static str) -> StartError {
@@ -255,6 +256,15 @@ mod tests {
         assert!(matches!(
             &error,
             Err(ManagerError::ProjectEnvironmentNotFound { project, .. }) if *project == checkout
+        ));
+        assert!(matches!(
+            error
+                .as_ref()
+                .err()
+                .and_then(|error| error.source())
+                .and_then(|cause| cause.downcast_ref::<ProjectEnvironmentError>()),
+            Some(ProjectEnvironmentError::NotFound { environment })
+                if *environment == checkout.join(".venv")
         ));
         assert_eq!(
             error.err().map(|error| error.to_string()),

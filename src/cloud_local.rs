@@ -19,8 +19,8 @@ use crate::error::Error;
 use crate::metadata::metadata_get;
 use crate::process::ChildError;
 use crate::service::{
-    ServiceStatus, StartError, StopError, ensure_project_environment, load_env_exports,
-    running_pid, uv_run_command,
+    ProjectEnvironmentError, ServiceStatus, StartError, StopError, ensure_project_environment,
+    load_env_exports, running_pid, uv_run_command,
 };
 
 /// A cloud-local command failed in a way cloud-local words itself.
@@ -58,14 +58,13 @@ pub(crate) enum CloudLocalError {
         path: PathBuf,
     },
     /// The cloud component has no Python environment, so `uv run --no-sync` cannot use it.
-    ///
-    /// `reason` is the text [`ensure_project_environment`] reports, which is not a typed error.
-    #[error("cannot {action} '{service}': {reason}")]
+    #[error("cannot {action} '{service}': {cause}")]
     ProjectEnvironmentNotFound {
         service: &'static str,
         action: &'static str,
         project: PathBuf,
-        reason: String,
+        #[source]
+        cause: ProjectEnvironmentError,
     },
     /// The installed cloud component predates the entry point `service` needs.
     #[error(
@@ -268,13 +267,11 @@ fn require_project_environment(
     service: &'static str,
     action: &'static str,
 ) -> Result<(), CloudLocalError> {
-    ensure_project_environment(cloud).map_err(|reason| {
-        CloudLocalError::ProjectEnvironmentNotFound {
-            service,
-            action,
-            project: cloud.to_owned(),
-            reason,
-        }
+    ensure_project_environment(cloud).map_err(|cause| CloudLocalError::ProjectEnvironmentNotFound {
+        service,
+        action,
+        project: cloud.to_owned(),
+        cause,
     })
 }
 
@@ -437,6 +434,13 @@ mod tests {
                 project,
                 ..
             } if *project == cloud
+        ));
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<ProjectEnvironmentError>()),
+            Some(ProjectEnvironmentError::NotFound { environment })
+                if *environment == cloud.join(".venv")
         ));
         assert_eq!(
             error.to_string(),

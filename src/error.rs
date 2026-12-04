@@ -4,15 +4,14 @@
 //! Each module defines the errors of its own operations; this module only gathers them into one
 //! type at the command boundary and decides which of them carry hint lines. The layout of a report
 //! lives in `text`.
-//!
-//! The typed error migration is in progress (see `design/error.md`). Until it completes, code that
-//! still reports a `String` reaches this type through [`Error::Legacy`], and a typed error handed
-//! to such code is turned into a `String` with [`legacy`], which keeps its hint lines.
 
 use std::io;
 
+use crate::args::{DecodeArgsError, ValidateMemberError};
 use crate::backend::BackendError;
+use crate::cli::RouteError;
 use crate::cloud_local::CloudLocalError;
+use crate::completion::CompletionError;
 use crate::environment::EnvironmentError;
 use crate::init::InitError;
 use crate::manager::ManagerError;
@@ -21,14 +20,22 @@ use crate::operations::OperationError;
 use crate::process::ChildError;
 use crate::progress::ProgressError;
 use crate::service::{StartError, StopError};
-use crate::text::Report;
 use crate::versions::VersionsError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    /// A message from code not yet migrated to typed errors, rendered verbatim.
-    #[error("{0}")]
-    Legacy(String),
+    /// The process arguments are not all UTF-8.
+    #[error(transparent)]
+    DecodeArgs(#[from] DecodeArgsError),
+    /// The first argument names no command.
+    #[error(transparent)]
+    Route(#[from] RouteError),
+    /// A target names no service of the command's inventory.
+    #[error(transparent)]
+    ValidateMember(#[from] ValidateMemberError),
+    /// `oqtopus completion` was asked for a shell it has no script for.
+    #[error(transparent)]
+    Completion(#[from] CompletionError),
     /// A one-shot external program was missing, could not start, or failed.
     #[error(transparent)]
     Child(#[from] ChildError),
@@ -102,7 +109,10 @@ impl Error {
                 "Use lowercase letters, digits, '.', '_' or '-', and start with a letter or digit."
                     .to_owned(),
             ],
-            Error::Legacy(_)
+            Error::DecodeArgs(_)
+            | Error::Route(_)
+            | Error::ValidateMember(_)
+            | Error::Completion(_)
             | Error::WriteResult { .. }
             | Error::Environment(
                 EnvironmentError::InvalidMetadata(_)
@@ -145,34 +155,13 @@ impl Error {
     }
 }
 
-impl From<String> for Error {
-    fn from(message: String) -> Self {
-        Error::Legacy(message)
-    }
-}
-
-// Temporary: removed when callers migrate (#48).
-impl From<EnvironmentError> for String {
-    fn from(error: EnvironmentError) -> Self {
-        legacy(error)
-    }
-}
-
-/// Converts a typed error for code that still reports `String`, keeping its hint lines.
-///
-/// The outermost [`crate::text::write_error`] adds the `Error: ` prefix, the trailing newline, and
-/// the flush exactly once, so the result must not contain them.
-pub(crate) fn legacy(error: impl Into<Error>) -> String {
-    Report(&error.into()).to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
 
     use super::*;
     use crate::progress::Reporter;
-    use crate::text::write_error;
+    use crate::text::{Report, write_error};
 
     fn hinted() -> Error {
         Error::from(EnvironmentError::MetadataNotFound {
@@ -187,16 +176,16 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_error_through_legacy_writes_identical_bytes() {
-        let direct = written(&hinted());
-        let through_legacy = written(&Error::from(legacy(hinted())));
+    fn a_hinted_error_writes_its_hint_after_the_message() {
+        let error = hinted();
+        let direct = written(&error);
 
         assert_eq!(
             direct,
             "Error: .metadata not found.\nThis directory is not an OQTOPUS backend environment.\n"
         );
-        assert_eq!(through_legacy, direct);
-        assert_eq!(through_legacy.matches("Error: ").count(), 1);
+        assert_eq!(direct.matches("Error: ").count(), 1);
+        assert_eq!(format!("Error: {}\n", Report(&error)), direct);
     }
 
     #[test]
@@ -214,7 +203,7 @@ mod tests {
              environment_root = /srv/old\n\
              current          = /srv/new\n"
         );
-        assert_eq!(written(&Error::from(legacy(error))), direct);
+        assert_eq!(format!("Error: {}\n", Report(&error)), direct);
     }
 
     #[test]
@@ -231,11 +220,56 @@ mod tests {
     }
 
     #[test]
-    fn legacy_text_is_rendered_verbatim() {
-        let error = Error::from("unknown command: foo".to_owned());
+    fn an_unknown_command_writes_one_line() {
+        let error = Error::from(RouteError::UnknownCommand {
+            command: "foo".to_owned(),
+        });
 
+        assert!(matches!(
+            &error,
+            Error::Route(RouteError::UnknownCommand { command }) if command == "foo"
+        ));
         assert!(error.hint().is_empty());
         assert_eq!(written(&error), "Error: unknown command: foo\n");
+    }
+
+    #[test]
+    fn a_non_utf8_argument_writes_one_line() {
+        let error = Error::from(DecodeArgsError::NotUtf8 {
+            argument: std::ffi::OsString::from("x"),
+        });
+
+        assert!(matches!(
+            error,
+            Error::DecodeArgs(DecodeArgsError::NotUtf8 { .. })
+        ));
+        assert!(error.hint().is_empty());
+        assert_eq!(
+            written(&error),
+            "Error: command-line arguments must be valid UTF-8.\n"
+        );
+    }
+
+    #[test]
+    fn an_unknown_member_writes_one_line() {
+        let error = Error::from(ValidateMemberError::Unknown {
+            target: "nope".to_owned(),
+        });
+
+        assert!(matches!(error, Error::ValidateMember(_)));
+        assert!(error.hint().is_empty());
+        assert_eq!(written(&error), "Error: unknown service: nope\n");
+    }
+
+    #[test]
+    fn an_unsupported_shell_writes_one_line() {
+        let error = Error::from(CompletionError::UnsupportedShell {
+            shell: "tcsh".to_owned(),
+        });
+
+        assert!(matches!(error, Error::Completion(_)));
+        assert!(error.hint().is_empty());
+        assert_eq!(written(&error), "Error: unsupported shell: tcsh\n");
     }
 
     #[test]
@@ -260,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_progress_failure_keeps_its_cause_and_text_through_legacy() {
+    fn a_progress_failure_keeps_its_cause_and_text() {
         let mut full: &mut [u8] = &mut [];
         let progress = Reporter::new(&mut full)
             .line("Started core (PID 1)")
@@ -283,6 +317,5 @@ mod tests {
             direct,
             format!("Error: failed to write progress: {cause}\n")
         );
-        assert_eq!(written(&Error::from(legacy(error))), direct);
     }
 }

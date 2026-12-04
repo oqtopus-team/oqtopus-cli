@@ -284,7 +284,7 @@ The downstream consumer boundary is not relaxed by this step.
 [Error handling](error.md) defines the target. It is reached in two stages,
 with `clap` between them.
 
-**Stage 1 prerequisite.** Before changing any error types, land a separate PR
+**Stage 1 prerequisite (done, #57).** Before changing any error types, land a separate PR
 with characterization tests that run the current CLI. For each failure below,
 assert exit status 1 and the complete stdout and stderr bytes, including any
 progress, the `Error: ` prefix on stderr, and trailing newlines.
@@ -303,7 +303,7 @@ progress, the `Error: ` prefix on stderr, and trailing newlines.
   The message ends with `already in progress (PID {pid}).` and
   `already in progress.`, respectively.
 
-**Stage 1, before `clap`: types only, identical output.** Replace every
+**Stage 1, before `clap`: types only, identical output (done).** Replace every
 `String` and `()` error with typed errors. Every cause is a `#[source]` from
 the start, so tests can check that it is reachable. Meanwhile each variant's
 `#[error(...)]` holds today's text byte for byte: where today's message
@@ -331,10 +331,11 @@ Stage 1 lands as small pull requests, each with zero snapshot diff:
 3. Domains: `backend`, `cloud_local`, `manager`.
 4. Remove `Legacy`. `args` goes last, because `clap` replaces most of it.
 
-While `Legacy` exists, a typed error passed to unconverted code is converted to
-`String` with `Report`, so its hint lines are kept, and the outermost
-`write_error` adds the prefix, newline, and flush once. A test checks the bytes
-of a typed error that reaches stderr through `Legacy`.
+While `Legacy` existed, a typed error passed to unconverted code was converted
+to `String` with `Report`, so its hint lines were kept, and the outermost
+`write_error` added the prefix, newline, and flush once. All four steps have
+landed: no `String` or `()` error, `Legacy` variant, or temporary conversion
+remains.
 
 An unchanged snapshot suite is necessary but not sufficient: snapshots record
 finished stdout and stderr separately, not the order between them or paths no

@@ -310,11 +310,10 @@ local CLI's scope.
 ## Deferred work
 
 The review explicitly defers the cross-cutting error-handling redesign. Its
-follow-up should retain underlying IO/network/archive errors, add operation and
-path context, and centralize user-facing formatting without breaking the
-Manager's exit/stream contract. Existing `String`/unit error APIs are retained
-in this cleanup except for errors necessary to express UTF-8 rejection and
-startup failures.
+follow-up retains underlying IO/network/archive errors, adds operation and
+path context, and centralizes user-facing formatting without breaking the
+Manager's exit/stream contract. [Error handling](error.md) specifies it; its
+typed errors are in place, and the final report text is pending.
 
 Adopting `clap`, structured JSON output, and a shared output trait remain
 separate changes. If the temporary migration document is deleted after the

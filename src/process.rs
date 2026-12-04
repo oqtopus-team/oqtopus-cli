@@ -139,11 +139,15 @@ mod tests {
     }
 
     #[test]
-    fn not_found_keeps_the_existing_message_through_legacy_callers() {
-        assert_eq!(
-            crate::error::legacy(ChildError::NotFound { program: "uv" }),
-            "'uv' is required but was not found on PATH."
-        );
+    fn not_found_keeps_the_existing_message() {
+        let mut out = Vec::new();
+        crate::text::write_error(
+            &mut out,
+            &crate::error::Error::from(ChildError::NotFound { program: "uv" }),
+        )
+        .expect("write to a vector");
+
+        assert_eq!(out, b"Error: 'uv' is required but was not found on PATH.\n");
     }
 
     #[test]
