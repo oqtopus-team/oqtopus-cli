@@ -15,7 +15,7 @@ use crate::backend::BackendError;
 use crate::cloud_local::CloudLocalError;
 use crate::environment::EnvironmentError;
 use crate::init::InitError;
-use crate::manager::ManagerStopError;
+use crate::manager::ManagerError;
 use crate::metadata::ReadMetadataError;
 use crate::operations::OperationError;
 use crate::process::ChildError;
@@ -73,9 +73,9 @@ pub(crate) enum Error {
     /// A cloud-local command failed in a way cloud-local words itself.
     #[error(transparent)]
     CloudLocal(#[from] CloudLocalError),
-    /// Stopping the manager failed in a way the manager words itself.
+    /// A manager command failed in a way the manager words itself.
     #[error(transparent)]
-    ManagerStop(#[from] ManagerStopError),
+    Manager(#[from] ManagerError),
 }
 
 impl Error {
@@ -137,7 +137,7 @@ impl Error {
             | Error::Stop(_)
             | Error::Backend(_)
             | Error::CloudLocal(_)
-            | Error::ManagerStop(_) => Vec::new(),
+            | Error::Manager(_) => Vec::new(),
         }
     }
 }

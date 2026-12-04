@@ -4,7 +4,7 @@ use std::io::Write;
 
 use crate::args::is_help;
 use crate::environment::{Environment, validate_environment};
-use crate::error::{self, Error};
+use crate::error::Error;
 use crate::lifecycle::{
     LifecycleKind, LifecycleOutcome, result_code, success, usage, write_already_running,
 };
@@ -15,13 +15,15 @@ use crate::service::{
     StopOutcome, ensure_project_environment, prepare_start, stop_process,
 };
 
+use super::ManagerError;
+
 /// The manager's name in its one-service inventory.
 const MANAGER: &str = "manager";
 
 pub(crate) fn manager_start<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<LifecycleOutcome, String> {
+) -> Result<LifecycleOutcome, Error> {
     if is_help(args) {
         return Ok(usage(LifecycleKind::ManagerStart, 0));
     }
@@ -37,7 +39,7 @@ pub(crate) fn manager_start<W: Write>(
 pub(crate) fn manager_stop<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<LifecycleOutcome, String> {
+) -> Result<LifecycleOutcome, Error> {
     if is_help(args) {
         return Ok(usage(LifecycleKind::ManagerStop, 0));
     }
@@ -45,14 +47,14 @@ pub(crate) fn manager_stop<W: Write>(
     if !args.is_empty() {
         return Ok(usage(LifecycleKind::ManagerStop, 1));
     }
-    stop_manager(&environment, out).map_err(error::legacy)?;
+    stop_manager(&environment, out)?;
     Ok(success())
 }
 
 pub(crate) fn manager_restart<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<LifecycleOutcome, String> {
+) -> Result<LifecycleOutcome, Error> {
     if is_help(args) {
         return Ok(usage(LifecycleKind::ManagerRestart, 0));
     }
@@ -60,28 +62,18 @@ pub(crate) fn manager_restart<W: Write>(
     if !args.is_empty() {
         return Ok(usage(LifecycleKind::ManagerRestart, 1));
     }
-    stop_manager(&environment, out).map_err(error::legacy)?;
+    stop_manager(&environment, out)?;
     start_manager(&environment, false, out)?;
     Ok(success())
 }
 
-/// Starting the manager failed in a way the manager words itself.
-#[derive(Debug, thiserror::Error)]
-enum ManagerStartError {
-    #[error("failed to start manager. The process exited immediately.")]
-    ExitedImmediately {
-        #[source]
-        cause: StartError,
-    },
-}
-
-/// Words a shared start failure for the manager.
-fn start_failure(error: StartError) -> String {
+/// Words a shared start failure for the manager; the others pass through unchanged.
+fn start_failure(error: StartError) -> Error {
     match error {
         error @ StartError::ExitedImmediately { .. } => {
-            ManagerStartError::ExitedImmediately { cause: error }.to_string()
+            ManagerError::ExitedImmediately { cause: error }.into()
         }
-        error => error::legacy(Error::Start(error)),
+        error => Error::Start(error),
     }
 }
 
@@ -89,10 +81,10 @@ fn start_manager<W: Write>(
     environment: &Environment,
     foreground: bool,
     out: &mut W,
-) -> Result<i32, String> {
+) -> Result<i32, Error> {
     let pending = match prepare_start(&environment.root, MANAGER).map_err(start_failure)? {
         StartPreparation::AlreadyRunning { pid } => {
-            write_already_running(out, MANAGER, pid).map_err(error::legacy)?;
+            write_already_running(out, MANAGER, pid)?;
             return Ok(0);
         }
         StartPreparation::Ready(pending) => pending,
@@ -107,29 +99,11 @@ fn start_manager<W: Write>(
     Ok(outcome.exit_code())
 }
 
-/// Stopping the manager failed in a way the manager words itself.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ManagerStopError {
-    #[error("failed to stop 'manager'. Could not send TERM to PID {pid}.")]
-    Signal {
-        pid: u32,
-        #[source]
-        cause: StopError,
-    },
-    #[error(
-        "failed to stop 'manager'. The process did not exit within 5 seconds after TERM was sent."
-    )]
-    Timeout {
-        #[source]
-        cause: StopError,
-    },
-}
-
 /// Words a shared stop failure for the manager; the others pass through unchanged.
 fn stop_failure(error: StopError) -> Error {
     match error {
-        StopError::Signal { pid, .. } => ManagerStopError::Signal { pid, cause: error }.into(),
-        error @ StopError::Timeout { .. } => ManagerStopError::Timeout { cause: error }.into(),
+        StopError::Signal { pid, .. } => ManagerError::StopSignal { pid, cause: error }.into(),
+        error @ StopError::Timeout { .. } => ManagerError::StopTimeout { cause: error }.into(),
         error => Error::Stop(error),
     }
 }
@@ -149,23 +123,21 @@ fn write_stop_outcome<W: Write>(out: &mut W, outcome: StopOutcome) -> Result<(),
     }
 }
 
-fn manager_command(environment: &Environment) -> Result<ServiceCommand, String> {
+/// Builds the command that runs the manager version bound in `.metadata`.
+fn manager_command(environment: &Environment) -> Result<ServiceCommand, ManagerError> {
     let metadata = environment.metadata.as_str();
-    let version = metadata_get(metadata, "manager_version")
-        .ok_or("cannot start manager. Missing manager_version in .metadata.")?;
+    let version = metadata_get(metadata, "manager_version").ok_or(ManagerError::MissingVersion)?;
     let project = if version.starts_with("branch:") {
         environment.root.join("manager")
     } else {
         environment.install_root.join(format!("manager-{version}"))
     };
     if !project.is_dir() {
-        return Err(format!(
-            "cannot start manager. Installed release directory not found: {}",
-            project.display()
-        ));
+        return Err(ManagerError::ProjectNotFound { project });
     }
-    ensure_project_environment(&project)
-        .map_err(|error| format!("cannot start manager. {error}"))?;
+    if let Err(detail) = ensure_project_environment(&project) {
+        return Err(ManagerError::ProjectEnvironmentNotFound { project, detail });
+    }
     Ok(ServiceCommand::uv_run(vec![
         "--project".into(),
         project.display().to_string(),
@@ -191,6 +163,7 @@ fn manager_command(environment: &Environment) -> Result<ServiceCommand, String> 
 mod tests {
     use std::error::Error as _;
     use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
     use std::process::ExitStatus;
 
     use super::*;
@@ -205,10 +178,13 @@ mod tests {
 
     #[test]
     fn an_immediate_exit_is_worded_by_manager_and_keeps_its_cause() {
-        let error = ManagerStartError::ExitedImmediately {
-            cause: exited_immediately(MANAGER),
-        };
+        let error = start_failure(exited_immediately(MANAGER));
 
+        assert!(matches!(
+            error,
+            Error::Manager(ManagerError::ExitedImmediately { .. })
+        ));
+        // The aggregate variant is transparent, so its source is the domain error's cause.
         assert!(matches!(
             error
                 .source()
@@ -219,8 +195,8 @@ mod tests {
             })
         ));
         assert_eq!(
-            start_failure(exited_immediately(MANAGER)),
-            "failed to start manager. The process exited immediately."
+            reported(&error),
+            "Error: failed to start manager. The process exited immediately.\n"
         );
     }
 
@@ -230,9 +206,64 @@ mod tests {
             service: MANAGER,
             owner: None,
         };
-        let expected = busy.to_string();
+        let expected = format!("Error: {busy}\n");
 
-        assert_eq!(start_failure(busy), expected);
+        let error = start_failure(busy);
+
+        assert!(matches!(error, Error::Start(StartError::Busy { .. })));
+        assert_eq!(reported(&error), expected);
+    }
+
+    fn environment(root: &Path, metadata: &str) -> Environment {
+        Environment {
+            metadata: metadata.to_owned(),
+            root: root.to_path_buf(),
+            install_root: root.join("releases"),
+        }
+    }
+
+    #[test]
+    fn a_missing_binding_cannot_build_the_command() {
+        let root = tempfile::tempdir().unwrap();
+
+        let error = manager_command(&environment(root.path(), "template=manager\n"));
+
+        assert!(matches!(error, Err(ManagerError::MissingVersion)));
+    }
+
+    #[test]
+    fn an_uninstalled_release_cannot_build_the_command() {
+        let root = tempfile::tempdir().unwrap();
+        let expected = root.path().join("releases/manager-v1.2.3");
+
+        let error = manager_command(&environment(root.path(), "manager_version=v1.2.3\n"));
+
+        assert!(matches!(
+            error,
+            Err(ManagerError::ProjectNotFound { project }) if project == expected
+        ));
+    }
+
+    #[test]
+    fn a_branch_checkout_without_a_python_environment_cannot_build_the_command() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("manager");
+        std::fs::create_dir(&checkout).unwrap();
+
+        let error = manager_command(&environment(root.path(), "manager_version=branch:main\n"));
+
+        assert!(matches!(
+            &error,
+            Err(ManagerError::ProjectEnvironmentNotFound { project, .. }) if *project == checkout
+        ));
+        assert_eq!(
+            error.err().map(|error| error.to_string()),
+            Some(format!(
+                "cannot start manager. Python environment not found: {}. \
+                 Install the component again to recreate it.",
+                checkout.join(".venv").display()
+            ))
+        );
     }
 
     fn signal_failure(service: &'static str) -> StopError {
@@ -269,7 +300,7 @@ mod tests {
         let signal = stop_failure(signal_failure("manager"));
         assert!(matches!(
             signal,
-            Error::ManagerStop(ManagerStopError::Signal { pid: 123, .. })
+            Error::Manager(ManagerError::StopSignal { pid: 123, .. })
         ));
         assert_eq!(
             reported(&signal),
@@ -285,7 +316,7 @@ mod tests {
         let timeout = stop_failure(timeout("manager"));
         assert!(matches!(
             timeout,
-            Error::ManagerStop(ManagerStopError::Timeout { .. })
+            Error::Manager(ManagerError::StopTimeout { .. })
         ));
         assert_eq!(
             reported(&timeout),
