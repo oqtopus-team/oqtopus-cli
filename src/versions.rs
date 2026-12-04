@@ -2,10 +2,10 @@
 
 use std::cmp::Ordering;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::metadata::{INVALID_UTF8, metadata_get};
+use crate::error;
+use crate::metadata::{ReadMetadataError, metadata_get, read_metadata};
 use crate::remote::{fetch_remote_tags, remote_refs_url};
 
 #[derive(Clone, Copy)]
@@ -198,12 +198,13 @@ impl OptionalEnvironment {
         if !path.is_file() {
             return Ok(None);
         }
-        let metadata = match fs::read_to_string(path) {
+        let metadata = match read_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                return Err(INVALID_UTF8.to_owned());
+            Err(error @ ReadMetadataError::InvalidUtf8 { .. }) => {
+                return Err(error::legacy(error));
             }
-            Err(_) => return Ok(None),
+            // Ignored by contract: an unreadable file supplies no context, like an absent one.
+            Err(ReadMetadataError::Read { .. }) => return Ok(None),
         };
         Ok(Self::from_metadata(metadata, template_name, require_name))
     }

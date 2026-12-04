@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::environment::{Environment, NamedEnvironment, validate_named_environment};
+use crate::error;
 use crate::metadata::metadata_get;
 use crate::service::{
     ServiceStatus, ensure_project_environment, load_env_exports, running_pid, uv_run_command,
@@ -59,9 +60,11 @@ pub(crate) fn cloud_local_info(args: &[String]) -> Result<CloudLocalInfo, String
         return Err("oqtopus cloud-local info does not accept arguments.".to_owned());
     }
 
-    validate_named_environment("cloud-local").map(|environment| CloudLocalInfo {
-        metadata: environment.environment.metadata,
-    })
+    validate_named_environment("cloud-local")
+        .map(|environment| CloudLocalInfo {
+            metadata: environment.environment.metadata,
+        })
+        .map_err(error::legacy)
 }
 
 pub(crate) fn cloud_local_status(args: &[String]) -> Result<CloudLocalStatus, String> {
