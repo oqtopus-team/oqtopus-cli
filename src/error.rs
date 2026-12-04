@@ -11,6 +11,8 @@
 
 use std::io;
 
+use crate::environment::EnvironmentError;
+use crate::metadata::ReadMetadataError;
 use crate::process::ChildError;
 use crate::progress::ProgressError;
 use crate::text::Report;
@@ -34,24 +36,42 @@ pub(crate) enum Error {
         #[source]
         cause: io::Error,
     },
-    /// Stands in for an error with hint lines until a module error that has them is migrated.
-    #[cfg(test)]
-    #[error("{message}")]
-    Hinted {
-        message: &'static str,
-        hint: &'static [&'static str],
-    },
+    /// The current directory is not a valid environment for the command's template.
+    #[error(transparent)]
+    Environment(#[from] EnvironmentError),
+    /// `.metadata` could not be read as text outside environment validation.
+    #[error(transparent)]
+    ReadMetadata(#[from] ReadMetadataError),
 }
 
 impl Error {
     /// The lines a report prints after the message, each on its own line.
     pub(crate) fn hint(&self) -> Vec<String> {
         match self {
-            Error::Legacy(_) | Error::Child(_) | Error::Progress(_) | Error::WriteResult { .. } => {
-                Vec::new()
+            Error::Environment(EnvironmentError::MetadataNotFound { template }) => {
+                vec![format!(
+                    "This directory is not an OQTOPUS {template} environment."
+                )]
             }
-            #[cfg(test)]
-            Error::Hinted { hint, .. } => hint.iter().map(|&line| line.to_owned()).collect(),
+            Error::Environment(EnvironmentError::RootMismatch {
+                environment_root,
+                current,
+            }) => vec![
+                format!("environment_root = {environment_root}"),
+                format!("current          = {}", current.display()),
+            ],
+            Error::Legacy(_)
+            | Error::WriteResult { .. }
+            | Error::Environment(
+                EnvironmentError::InvalidMetadata(_)
+                | EnvironmentError::UnreadableMetadata { .. }
+                | EnvironmentError::MissingKey { .. }
+                | EnvironmentError::TemplateMismatch { .. }
+                | EnvironmentError::ResolveCurrentDirectory { .. },
+            )
+            | Error::ReadMetadata(_)
+            | Error::Child(_)
+            | Error::Progress(_) => Vec::new(),
         }
     }
 }
@@ -59,6 +79,13 @@ impl Error {
 impl From<String> for Error {
     fn from(message: String) -> Self {
         Error::Legacy(message)
+    }
+}
+
+// Temporary: removed when callers migrate (#48).
+impl From<EnvironmentError> for String {
+    fn from(error: EnvironmentError) -> Self {
+        legacy(error)
     }
 }
 
@@ -79,10 +106,9 @@ mod tests {
     use crate::text::write_error;
 
     fn hinted() -> Error {
-        Error::Hinted {
-            message: ".metadata not found.",
-            hint: &["This directory is not an OQTOPUS backend environment."],
-        }
+        Error::from(EnvironmentError::MetadataNotFound {
+            template: "backend",
+        })
     }
 
     fn written(error: &Error) -> String {
@@ -102,6 +128,37 @@ mod tests {
         );
         assert_eq!(through_legacy, direct);
         assert_eq!(through_legacy.matches("Error: ").count(), 1);
+    }
+
+    #[test]
+    fn a_root_mismatch_writes_both_directories_as_hint_lines() {
+        let error = Error::from(EnvironmentError::RootMismatch {
+            environment_root: "/srv/old".to_owned(),
+            current: "/srv/new".into(),
+        });
+
+        let direct = written(&error);
+
+        assert_eq!(
+            direct,
+            "Error: Current directory does not match environment_root.\n\
+             environment_root = /srv/old\n\
+             current          = /srv/new\n"
+        );
+        assert_eq!(written(&Error::from(legacy(error))), direct);
+    }
+
+    #[test]
+    fn hintless_environment_errors_render_one_line() {
+        let error = Error::from(EnvironmentError::MissingKey {
+            key: "install_root",
+        });
+
+        assert!(error.hint().is_empty());
+        assert_eq!(
+            written(&error),
+            "Error: invalid .metadata: missing install_root.\n"
+        );
     }
 
     #[test]
