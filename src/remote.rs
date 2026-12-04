@@ -115,9 +115,21 @@ fn https_proxy(var: impl Fn(&str) -> Option<String>) -> Result<Option<Proxy>, ()
         {
             return Err(());
         }
+        let password = password
+            .map(|password| percent_decode_str(password).decode_utf8())
+            .transpose()
+            .map_err(|_| ())?;
+        // RFC 1929 sends each SOCKS5 field after a one-byte length and forbids empty
+        // fields, and ureq sends a missing password as empty. Such settings could never
+        // authenticate, so reject them here instead of at the first connection.
+        if matches!(protocol, ProxyProtocol::Socks5 | ProxyProtocol::Socks5h) {
+            let valid = |field: &str| (1..=255).contains(&field.len());
+            if !valid(&username) || !password.as_deref().is_some_and(valid) {
+                return Err(());
+            }
+        }
         builder = builder.username(&username);
         if let Some(password) = password {
-            let password = percent_decode_str(password).decode_utf8().map_err(|_| ())?;
             builder = builder.password(&password);
         }
     }
@@ -291,6 +303,9 @@ mod tests {
             ("user:p%2fss", "user:p/ss"),
             ("user:p%20ss", "user:p ss"),
             ("user:p%C3%A9ss", "user:p\u{e9}ss"),
+            ("user:p%3fss", "user:p?ss"),
+            ("user:p%23ss", "user:p#ss"),
+            ("user:p%40proxy.invalid", "user:p@proxy.invalid"),
         ] {
             let spec = format!("http://{userinfo}@proxy.example:3128");
             let proxy = proxy_for(&[("https_proxy", &spec)]).unwrap().unwrap();
@@ -355,20 +370,43 @@ mod tests {
     fn socks_credentials_preserve_each_decoded_field() {
         for scheme in ["socks5", "socks5h"] {
             for (userinfo, username, password) in [
-                ("u%40ser:p%40ss", "u@ser", Some("p@ss")),
-                ("user:p%25ss", "user", Some("p%ss")),
-                ("user:p%2540ss", "user", Some("p%40ss")),
-                ("user:p+ss", "user", Some("p+ss")),
-                ("u%40ser", "u@ser", None),
-                ("user:", "user", Some("")),
-                ("u%3Aser:pass", "u:ser", Some("pass")),
-                ("u%3Aser", "u:ser", None),
+                ("u%40ser:p%40ss", "u@ser", "p@ss"),
+                ("user:p%25ss", "user", "p%ss"),
+                ("user:p%2540ss", "user", "p%40ss"),
+                ("user:p+ss", "user", "p+ss"),
+                ("u%3Aser:pass", "u:ser", "pass"),
             ] {
                 let spec = format!("{scheme}://{userinfo}@proxy.example:3128");
                 let proxy = proxy_for(&[("https_proxy", &spec)]).unwrap().unwrap();
                 assert_eq!(proxy.username(), Some(username), "{spec}");
-                assert_eq!(proxy.password(), password, "{spec}");
+                assert_eq!(proxy.password(), Some(password), "{spec}");
             }
+        }
+    }
+
+    #[test]
+    fn socks_credentials_reject_fields_that_cannot_authenticate() {
+        let long = "x".repeat(256);
+        let max = "x".repeat(255);
+        // A multi-byte character counts by its encoded length.
+        let long_multibyte = "%C3%A9".repeat(128);
+        for scheme in ["socks5", "socks5h"] {
+            for userinfo in [
+                "u%40ser".to_owned(),
+                "u%3Aser".to_owned(),
+                "user:".to_owned(),
+                ":pass".to_owned(),
+                format!("{long}:pass"),
+                format!("user:{long}"),
+                format!("user:{long_multibyte}"),
+            ] {
+                let spec = format!("{scheme}://{userinfo}@proxy.example:3128");
+                assert!(proxy_for(&[("https_proxy", &spec)]).is_err(), "{spec}");
+            }
+            let spec = format!("{scheme}://{max}:{max}@proxy.example:3128");
+            let proxy = proxy_for(&[("https_proxy", &spec)]).unwrap().unwrap();
+            assert_eq!(proxy.username(), Some(max.as_str()));
+            assert_eq!(proxy.password(), Some(max.as_str()));
         }
     }
 

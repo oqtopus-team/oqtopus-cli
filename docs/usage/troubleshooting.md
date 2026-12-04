@@ -59,7 +59,8 @@ the password `p@ss`. A literal `+` stays `+`.
 Any character can be encoded this way, including `/`, `:`, and non-ASCII
 characters. HTTP and HTTPS proxies use HTTP Basic authentication, which cannot
 represent `:` in a username, so such a username is rejected; SOCKS5 and SOCKS5h
-proxies accept it.
+proxies accept it. SOCKS5 and SOCKS5h proxies require both a username and a
+password, each 1 to 255 bytes after decoding; other credentials are rejected.
 
 ```bash
 export https_proxy=http://proxy.example.com:3128
