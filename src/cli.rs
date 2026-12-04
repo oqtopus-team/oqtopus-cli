@@ -13,6 +13,7 @@ use crate::cloud_local::{
     cloud_local_versions,
 };
 use crate::completion::completion;
+use crate::error::Error;
 use crate::init::init;
 use crate::manager::{
     manager_info, manager_install, manager_restart, manager_start, manager_status, manager_stop,
@@ -133,69 +134,83 @@ pub(crate) fn run(args: &[String]) -> i32 {
     let command_args = args.get(2..).unwrap_or_default();
     let top_level_args = args.get(1..).unwrap_or_default();
 
-    // Commands report their own exit status; a returned message is always a failure.
+    // Commands report their own exit status; a returned error is always a failure.
     //
     // Most commands compute a result and then render it, so they take the stdout lock only for the
     // rendering step. The install, build, uninstall, and update routes instead stream progress
     // while they work, so they hold one lock across both the command and its final output; that
     // keeps progress and result in a single ordered stream.
-    let outcome: Result<i32, String> = match route(args) {
+    let outcome: Result<i32, Error> = match route(args) {
         Route::Help => text::write_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
-            .map_err(|error| format!("failed to write help: {error}")),
+            .map_err(write_failed("help")),
         Route::Version => text::write_version(&mut io::stdout().lock(), &version_info())
             .map(|()| EXIT_SUCCESS)
-            .map_err(|error| format!("failed to write version: {error}")),
-        Route::Init => init(top_level_args).and_then(|result| {
-            text::write_init(&mut io::stdout().lock(), &result)
-                .map(|()| result.exit_code())
-                .map_err(|error| format!("failed to write init result: {error}"))
-        }),
-        Route::Completion => completion(top_level_args).and_then(|result| {
-            text::write_completion(&mut io::stdout().lock(), &result)
-                .map(|()| result.exit_code())
-                .map_err(|error| format!("failed to write completion result: {error}"))
-        }),
-        Route::UnknownCommand => Err(format!("unknown command: {}", args[0])),
+            .map_err(write_failed("version")),
+        Route::Init => init(top_level_args)
+            .map_err(Error::from)
+            .and_then(|result| {
+                text::write_init(&mut io::stdout().lock(), &result)
+                    .map(|()| result.exit_code())
+                    .map_err(write_failed("init result"))
+            }),
+        Route::Completion => completion(top_level_args)
+            .map_err(Error::from)
+            .and_then(|result| {
+                text::write_completion(&mut io::stdout().lock(), &result)
+                    .map(|()| result.exit_code())
+                    .map_err(write_failed("completion result"))
+            }),
+        Route::UnknownCommand => Err(Error::from(format!("unknown command: {}", args[0]))),
         Route::BackendHelp => text::write_backend_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
-            .map_err(|error| format!("failed to write backend help: {error}")),
-        Route::BackendUnknown => Err(format!("unknown backend command: {}", args[1])),
-        Route::BackendInfo => backend_info(command_args).and_then(|info| {
-            text::write_backend_info(&mut io::stdout().lock(), &info)
-                .map(|()| EXIT_SUCCESS)
-                .map_err(|error| format!("failed to write backend info: {error}"))
-        }),
-        Route::BackendStatus => backend_status(command_args).and_then(|status| {
-            text::write_backend_status(&mut io::stdout().lock(), &status)
-                .map(|()| EXIT_SUCCESS)
-                .map_err(|error| format!("failed to write backend status: {error}"))
-        }),
-        Route::BackendDeviceStatus => backend_device_status(command_args).and_then(|status| {
-            text::write_backend_device_status(&mut io::stdout().lock(), &status)
-                .map(|()| status.exit_code())
-                .map_err(|error| format!("failed to write backend device status: {error}"))
-        }),
-        Route::BackendVersions => backend_versions(command_args).and_then(|result| {
-            text::write_versions(&mut io::stdout().lock(), &result)
-                .map(|()| result.exit_code())
-                .map_err(|error| format!("failed to write backend versions: {error}"))
-        }),
+            .map_err(write_failed("backend help")),
+        Route::BackendUnknown => Err(Error::from(format!("unknown backend command: {}", args[1]))),
+        Route::BackendInfo => backend_info(command_args)
+            .map_err(Error::from)
+            .and_then(|info| {
+                text::write_backend_info(&mut io::stdout().lock(), &info)
+                    .map(|()| EXIT_SUCCESS)
+                    .map_err(write_failed("backend info"))
+            }),
+        Route::BackendStatus => {
+            backend_status(command_args)
+                .map_err(Error::from)
+                .and_then(|status| {
+                    text::write_backend_status(&mut io::stdout().lock(), &status)
+                        .map(|()| EXIT_SUCCESS)
+                        .map_err(write_failed("backend status"))
+                })
+        }
+        Route::BackendDeviceStatus => backend_device_status(command_args)
+            .map_err(Error::from)
+            .and_then(|status| {
+                text::write_backend_device_status(&mut io::stdout().lock(), &status)
+                    .map(|()| status.exit_code())
+                    .map_err(write_failed("backend device status"))
+            }),
+        Route::BackendVersions => backend_versions(command_args)
+            .map_err(Error::from)
+            .and_then(|result| {
+                text::write_versions(&mut io::stdout().lock(), &result)
+                    .map(|()| result.exit_code())
+                    .map_err(write_failed("backend versions"))
+            }),
         Route::BackendInstall => operation_stdout(
             |out| backend_install(command_args, out),
-            "failed to write backend install result",
+            "backend install result",
         ),
         Route::BackendBuild => operation_stdout(
             |out| backend_build(command_args, out),
-            "failed to write backend build result",
+            "backend build result",
         ),
         Route::BackendUninstall => operation_stdout(
             |out| backend_uninstall(command_args, out),
-            "failed to write backend uninstall result",
+            "backend uninstall result",
         ),
         Route::BackendUpdate => operation_stdout(
             |out| backend_update(command_args, out),
-            "failed to write backend update result",
+            "backend update result",
         ),
         Route::BackendStart => lifecycle_stdout(|out, _err| backend_start(command_args, out)),
         Route::BackendStop => lifecycle_stdout(|out, err| backend_stop(command_args, out, err)),
@@ -204,34 +219,43 @@ pub(crate) fn run(args: &[String]) -> i32 {
         }
         Route::CloudLocalHelp => text::write_cloud_local_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
-            .map_err(|error| format!("failed to write cloud-local help: {error}")),
-        Route::CloudLocalUnknown => Err(format!("unknown cloud-local command: {}", args[1])),
-        Route::CloudLocalInfo => cloud_local_info(command_args).and_then(|info| {
-            text::write_cloud_local_info(&mut io::stdout().lock(), &info)
-                .map(|()| EXIT_SUCCESS)
-                .map_err(|error| format!("failed to write cloud-local info: {error}"))
-        }),
-        Route::CloudLocalStatus => cloud_local_status(command_args).and_then(|status| {
-            text::write_cloud_local_status(&mut io::stdout().lock(), &status)
-                .map(|()| EXIT_SUCCESS)
-                .map_err(|error| format!("failed to write cloud-local status: {error}"))
-        }),
-        Route::CloudLocalVersions => cloud_local_versions(command_args).and_then(|result| {
-            text::write_versions(&mut io::stdout().lock(), &result)
-                .map(|()| result.exit_code())
-                .map_err(|error| format!("failed to write cloud-local versions: {error}"))
-        }),
+            .map_err(write_failed("cloud-local help")),
+        Route::CloudLocalUnknown => Err(Error::from(format!(
+            "unknown cloud-local command: {}",
+            args[1]
+        ))),
+        Route::CloudLocalInfo => cloud_local_info(command_args)
+            .map_err(Error::from)
+            .and_then(|info| {
+                text::write_cloud_local_info(&mut io::stdout().lock(), &info)
+                    .map(|()| EXIT_SUCCESS)
+                    .map_err(write_failed("cloud-local info"))
+            }),
+        Route::CloudLocalStatus => cloud_local_status(command_args)
+            .map_err(Error::from)
+            .and_then(|status| {
+                text::write_cloud_local_status(&mut io::stdout().lock(), &status)
+                    .map(|()| EXIT_SUCCESS)
+                    .map_err(write_failed("cloud-local status"))
+            }),
+        Route::CloudLocalVersions => cloud_local_versions(command_args)
+            .map_err(Error::from)
+            .and_then(|result| {
+                text::write_versions(&mut io::stdout().lock(), &result)
+                    .map(|()| result.exit_code())
+                    .map_err(write_failed("cloud-local versions"))
+            }),
         Route::CloudLocalInstall => operation_stdout(
             |out| cloud_local_install(command_args, out),
-            "failed to write cloud-local install result",
+            "cloud-local install result",
         ),
         Route::CloudLocalUninstall => operation_stdout(
             |out| cloud_local_uninstall(command_args, out),
-            "failed to write cloud-local uninstall result",
+            "cloud-local uninstall result",
         ),
         Route::CloudLocalUpdate => operation_stdout(
             |out| cloud_local_update(command_args, out),
-            "failed to write cloud-local update result",
+            "cloud-local update result",
         ),
         Route::CloudLocalStart => {
             lifecycle_stdout(|out, err| cloud_local_start(command_args, out, err))
@@ -244,34 +268,42 @@ pub(crate) fn run(args: &[String]) -> i32 {
         }
         Route::ManagerHelp => text::write_manager_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
-            .map_err(|error| format!("failed to write manager help: {error}")),
-        Route::ManagerUnknown => Err(format!("unknown manager command: {}", args[1])),
-        Route::ManagerInfo => manager_info(command_args).and_then(|info| {
-            text::write_manager_info(&mut io::stdout().lock(), &info)
-                .map(|()| EXIT_SUCCESS)
-                .map_err(|error| format!("failed to write manager info: {error}"))
-        }),
-        Route::ManagerStatus => manager_status(command_args).and_then(|status| {
-            text::write_manager_status(&mut io::stdout().lock(), &status)
-                .map(|()| EXIT_SUCCESS)
-                .map_err(|error| format!("failed to write manager status: {error}"))
-        }),
-        Route::ManagerVersions => manager_versions(command_args).and_then(|result| {
-            text::write_versions(&mut io::stdout().lock(), &result)
-                .map(|()| result.exit_code())
-                .map_err(|error| format!("failed to write manager versions: {error}"))
-        }),
+            .map_err(write_failed("manager help")),
+        Route::ManagerUnknown => Err(Error::from(format!("unknown manager command: {}", args[1]))),
+        Route::ManagerInfo => manager_info(command_args)
+            .map_err(Error::from)
+            .and_then(|info| {
+                text::write_manager_info(&mut io::stdout().lock(), &info)
+                    .map(|()| EXIT_SUCCESS)
+                    .map_err(write_failed("manager info"))
+            }),
+        Route::ManagerStatus => {
+            manager_status(command_args)
+                .map_err(Error::from)
+                .and_then(|status| {
+                    text::write_manager_status(&mut io::stdout().lock(), &status)
+                        .map(|()| EXIT_SUCCESS)
+                        .map_err(write_failed("manager status"))
+                })
+        }
+        Route::ManagerVersions => manager_versions(command_args)
+            .map_err(Error::from)
+            .and_then(|result| {
+                text::write_versions(&mut io::stdout().lock(), &result)
+                    .map(|()| result.exit_code())
+                    .map_err(write_failed("manager versions"))
+            }),
         Route::ManagerInstall => operation_stdout(
             |out| manager_install(command_args, out),
-            "failed to write manager install result",
+            "manager install result",
         ),
         Route::ManagerUninstall => operation_stdout(
             |out| manager_uninstall(command_args, out),
-            "failed to write manager uninstall result",
+            "manager uninstall result",
         ),
         Route::ManagerUpdate => operation_stdout(
             |out| manager_update(command_args, out),
-            "failed to write manager update result",
+            "manager update result",
         ),
         Route::ManagerStart => lifecycle_stdout(|out, _err| manager_start(command_args, out)),
         Route::ManagerStop => lifecycle_stdout(|out, _err| manager_stop(command_args, out)),
@@ -292,24 +324,27 @@ fn lifecycle_stdout(
         &mut io::StdoutLock<'_>,
         &mut io::StderrLock<'_>,
     ) -> Result<crate::lifecycle::LifecycleOutcome, String>,
-) -> Result<i32, String> {
+) -> Result<i32, Error> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    command(&mut stdout, &mut stderr).and_then(|result| {
-        text::write_lifecycle(&mut stdout, &result)
-            .map(|()| result.exit_code())
-            .map_err(|error| format!("failed to write lifecycle result: {error}"))
-    })
+    let result = command(&mut stdout, &mut stderr)?;
+    text::write_lifecycle(&mut stdout, &result)
+        .map(|()| result.exit_code())
+        .map_err(write_failed("lifecycle result"))
 }
 
 fn operation_stdout(
     command: impl FnOnce(&mut io::StdoutLock<'_>) -> Result<crate::operations::OperationOutcome, String>,
-    write_error_context: &str,
-) -> Result<i32, String> {
+    what: &'static str,
+) -> Result<i32, Error> {
     let mut stdout = io::stdout().lock();
-    command(&mut stdout).and_then(|result| {
-        text::write_operation(&mut stdout, &result)
-            .map(|()| result.exit_code())
-            .map_err(|error| format!("{write_error_context}: {error}"))
-    })
+    let result = command(&mut stdout)?;
+    text::write_operation(&mut stdout, &result)
+        .map(|()| result.exit_code())
+        .map_err(write_failed(what))
+}
+
+/// Wraps a failure to write the final result of a command.
+fn write_failed(what: &'static str) -> impl FnOnce(io::Error) -> Error {
+    move |cause| Error::WriteResult { what, cause }
 }

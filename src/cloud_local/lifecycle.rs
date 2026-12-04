@@ -2,6 +2,7 @@
 
 use crate::args::{is_help, single_target, validate_member};
 use crate::environment::{NamedEnvironment, validate_named_environment};
+use crate::error::Error;
 use crate::lifecycle::{LifecycleKind, LifecycleOutcome, line, result_code, success, usage};
 use crate::service::{
     BackgroundOutput, ServiceCommand, StopStyle, ensure_command, ensure_project_environment,
@@ -188,7 +189,7 @@ fn stop_many_named<W: Write, E: Write>(
     let mut failed = false;
     for service in services {
         if let Err(error) = stop_cloud_service(environment, service, out) {
-            let _ = write_error(err, &error);
+            let _ = write_error(err, &Error::from(error));
             failed = true;
         }
     }

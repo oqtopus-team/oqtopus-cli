@@ -299,6 +299,7 @@ dependencies = [
  "percent-encoding",
  "tar",
  "tempfile",
+ "thiserror",
  "ureq",
 ]
 
