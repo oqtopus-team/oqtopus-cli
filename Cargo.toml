@@ -11,8 +11,9 @@ libc = "0.2"
 percent-encoding = "2"
 tar = "0.4"
 tempfile = "3"
-# Trust the OS certificate store and support SOCKS proxies, as curl did.
-ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "socks-proxy"] }
+# Trust the OS certificate store and support SOCKS proxies, as curl did. 3.5 is the
+# first release whose ProxyBuilder keeps decoded credentials intact.
+ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier", "socks-proxy"] }
 
 [features]
 # Compiles the `OQTOPUS_TEST_*` fixture overrides the characterization suite needs.
