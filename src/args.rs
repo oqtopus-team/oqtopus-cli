@@ -11,10 +11,11 @@ pub(crate) fn single_target(args: &[String]) -> Option<&str> {
     (args.len() == 1 && !args[0].is_empty()).then(|| args[0].as_str())
 }
 
-/// Rejects a target that is not part of a domain's service inventory.
-pub(crate) fn validate_member(target: &str, services: &[&str]) -> Result<(), String> {
+/// Resolves a target to its entry in a domain's service inventory, rejecting unknown names.
+pub(crate) fn validate_member<'a>(target: &str, services: &[&'a str]) -> Result<&'a str, String> {
     services
-        .contains(&target)
-        .then_some(())
+        .iter()
+        .copied()
+        .find(|service| *service == target)
         .ok_or_else(|| format!("unknown service: {target}"))
 }

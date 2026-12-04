@@ -304,6 +304,56 @@ fn already_running_service_skips_before_dependencies_and_bindings() {
 }
 
 #[test]
+fn missing_uv_is_reported_before_the_service_command_is_built() {
+    for (template, args, unbuildable) in [
+        (
+            EnvironmentTemplate::Backend,
+            &["backend", "start", "core"][..],
+            "Error: cannot start 'core'. Missing engine_version in .metadata.\n",
+        ),
+        (
+            EnvironmentTemplate::CloudLocal,
+            &["cloud-local", "start", "worker"],
+            "Error: cannot start 'worker': cloud component is not installed.\n",
+        ),
+        (
+            EnvironmentTemplate::Manager,
+            &["manager", "start"],
+            "Error: cannot start manager. Missing manager_version in .metadata.\n",
+        ),
+    ] {
+        // No binding, so building the command would fail; `uv` is checked first.
+        let context = TestContext::new();
+        context.create_environment(template, &[]);
+
+        let without_uv = context
+            .rust_command(args)
+            .env("PATH", context.root().join("bin"))
+            .output()
+            .expect("start service without uv");
+
+        assert_eq!(without_uv.status.code(), Some(1), "{args:?}");
+        assert!(without_uv.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8(without_uv.stderr).expect("UTF-8 output"),
+            "Error: 'uv' is required but was not found on PATH.\n",
+            "{args:?}"
+        );
+
+        context.write_executable("uv", b"#!/bin/sh\nexit 0\n");
+        let with_uv = context.rust_command(args).output().expect("start service");
+
+        assert_eq!(with_uv.status.code(), Some(1), "{args:?}");
+        assert!(with_uv.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8(with_uv.stderr).expect("UTF-8 output"),
+            unbuildable,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn lifecycle_routes_reject_unknown_services_and_extra_arguments() {
     for (template, args, expected) in [
         (
