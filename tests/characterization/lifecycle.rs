@@ -1,7 +1,8 @@
-use std::fs;
-use std::path::Path;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
-use crate::harness::{EnvironmentTemplate, TestContext};
+use crate::harness::{EnvironmentTemplate, TestContext, assert_written, stderr, stdout};
 
 const CLOUD_ENTRIES: [(&str, &str); 5] = [
     ("user", "oqtopus-cloud-user-api"),
@@ -674,6 +675,130 @@ fn cloud_local_database_failure_does_not_report_success_or_restart() {
                 .filter(|line| line.starts_with("args="))
                 .count(),
             1
+        );
+    }
+}
+
+/// Makes stopping `service` fail without affecting any other service.
+///
+/// The PID file is stale and `pids/` is read-only, so the stale file cannot be removed. Which
+/// failure this is does not matter to the tests that use it: they need one service to fail.
+///
+/// Bind the returned guard to a named variable after the `TestContext` (`let _pids = ...`, not
+/// `let _ = ...`), so it lives until the test ends and is dropped before the sandbox.
+#[must_use]
+fn make_stop_fail(context: &TestContext, service: &str) -> WritableOnDrop {
+    let pids = context.work_dir().join("pids");
+    fs::create_dir_all(&pids).expect("create PID directory");
+    fs::write(pids.join(format!("{service}.pid")), "stale\n").expect("write stale PID file");
+    fs::set_permissions(&pids, Permissions::from_mode(0o555))
+        .expect("make PID directory read-only");
+    WritableOnDrop(pids)
+}
+
+/// Restores write access to a directory when dropped, including while a failing test unwinds,
+/// so the sandbox can still be removed. Removal ignores errors and would leave it behind.
+struct WritableOnDrop(PathBuf);
+
+impl Drop for WritableOnDrop {
+    fn drop(&mut self) {
+        // Panicking here during unwinding would abort the test run; at worst the sandbox stays.
+        let _ = fs::set_permissions(&self.0, Permissions::from_mode(0o755));
+    }
+}
+
+fn bypasses_file_permissions() -> bool {
+    // SAFETY: geteuid has no arguments or memory-safety preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// `backend stop all` reports a failed service where it fails, on stderr, then stops the remaining
+/// services.
+///
+/// Snapshots record stdout and stderr separately, so they cannot show where the `Error:` line
+/// falls among the progress lines; [`assert_written`] checks both the order and the streams.
+#[test]
+fn backend_stop_all_reports_a_failure_in_sequence_and_continues() {
+    if bypasses_file_permissions() {
+        return;
+    }
+    // `restart all` starts nothing after a failed stop, so its output is that of `stop all`.
+    for action in ["stop", "restart"] {
+        let context = TestContext::new();
+        context.create_environment(EnvironmentTemplate::Backend, &[]);
+        // Fifth of seven in stop order, so two services remain after the failure. The PID file
+        // stays, so the second run of `assert_written` fails the same way.
+        let _pids = make_stop_fail(&context, "mitigator");
+
+        assert_written(
+            action,
+            || context.rust_command(["backend", action, "all"]),
+            1,
+            &[
+                stdout("core: Stopped\n"),
+                stdout("sse_engine: Stopped\n"),
+                stdout("combiner: Stopped\n"),
+                stdout("estimator: Stopped\n"),
+                // The failure is reported between the services stopped before and after it.
+                stderr("Error: failed to remove stale PID file: Permission denied (os error 13)\n"),
+                stdout("tranqu: Stopped\n"),
+                stdout("gateway: Stopped\n"),
+            ],
+        );
+    }
+}
+
+/// The cloud-local counterpart of the backend test above, whose stop order ends with the database.
+///
+/// Stopping the database runs `oqtopus-cloud-infra` as a child that inherits both streams, so this
+/// also shows that the CLI's progress line reaches the stream before the child's output. It does
+/// not show an explicit flush: the standard library writes stdout at each line break, so a
+/// complete line arrives in order with or without one.
+#[test]
+fn cloud_local_stop_all_reports_a_failure_in_sequence_with_child_output() {
+    if bypasses_file_permissions() {
+        return;
+    }
+    for (action, infra_exit, after_child) in [
+        ("stop", "0", vec![stdout("Stopped db\n")]),
+        ("restart", "0", vec![stdout("Stopped db\n")]),
+        // The infra command fails too; its own message comes before the CLI's report of it.
+        (
+            "stop",
+            "7",
+            vec![
+                stderr("infra failed\n"),
+                stderr("Error: failed to stop db.\n"),
+            ],
+        ),
+    ] {
+        let (context, cloud) = database_context();
+        // Third of six in stop order, so three services remain after the failure.
+        let _pids = make_stop_fail(&context, "admin");
+        let mut expected = vec![
+            stdout("user is not running.\n"),
+            stdout("provider is not running.\n"),
+            stderr("Error: failed to remove stale PID file: Permission denied (os error 13)\n"),
+            stdout("user_signup is not running.\n"),
+            stdout("worker is not running.\n"),
+            stdout("Stopping db\n"),
+            // Written by the child: the fixture `uv` prints the arguments it was run with.
+            stdout(format!(
+                "uv run --no-sync --project {} oqtopus-cloud-infra stop\n",
+                cloud.display()
+            )),
+        ];
+        expected.extend(after_child);
+
+        assert_written(
+            &format!("{action} with infra exit {infra_exit}"),
+            || {
+                let mut command = context.rust_command(["cloud-local", action, "all"]);
+                command.env("INFRA_EXIT", infra_exit);
+                command
+            },
+            1,
+            &expected,
         );
     }
 }
