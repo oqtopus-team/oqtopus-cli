@@ -1,7 +1,5 @@
 //! Result data shared by lifecycle commands.
 
-use std::io::Write;
-
 #[derive(Clone, Copy)]
 pub(crate) enum LifecycleKind {
     BackendStart,
@@ -45,9 +43,4 @@ pub(crate) fn usage(kind: LifecycleKind, exit_code: i32) -> LifecycleOutcome {
         output: LifecycleOutput::Usage(kind),
         exit_code,
     }
-}
-pub(crate) fn line(out: &mut impl Write, message: impl std::fmt::Display) -> Result<(), String> {
-    writeln!(out, "{message}").map_err(|error| format!("failed to write progress: {error}"))?;
-    out.flush()
-        .map_err(|error| format!("failed to write progress: {error}"))
 }
