@@ -4,6 +4,7 @@ use std::io::Write;
 
 use crate::args::is_help;
 use crate::environment::validate_environment;
+use crate::error;
 use crate::operations::{
     OperationKind, OperationOutcome, install_release, install_version, success, uninstall, usage,
 };
@@ -37,7 +38,8 @@ pub(crate) fn manager_install<W: Write>(
         (!version.is_empty()).then_some(version),
         false,
         &mut Reporter::new(out),
-    )?;
+    )
+    .map_err(error::legacy)?;
     Ok(success())
 }
 
@@ -52,7 +54,7 @@ pub(crate) fn manager_uninstall<W: Write>(
     if args.len() != 1 || args[0].is_empty() {
         return Ok(usage(OperationKind::ManagerUninstall, 1));
     }
-    uninstall(&environment, COMPONENT, &args[0], &mut Reporter::new(out))?;
+    uninstall(&environment, COMPONENT, &args[0], &mut Reporter::new(out)).map_err(error::legacy)?;
     Ok(success())
 }
 
@@ -73,6 +75,7 @@ pub(crate) fn manager_update<W: Write>(
         None,
         false,
         &mut Reporter::new(out),
-    )?;
+    )
+    .map_err(error::legacy)?;
     Ok(success())
 }
