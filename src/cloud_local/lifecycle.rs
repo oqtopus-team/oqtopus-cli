@@ -2,8 +2,9 @@
 
 use crate::args::{is_help, single_target, validate_member};
 use crate::environment::{NamedEnvironment, validate_named_environment};
-use crate::error::Error;
-use crate::lifecycle::{LifecycleKind, LifecycleOutcome, line, result_code, success, usage};
+use crate::error::{self, Error};
+use crate::lifecycle::{LifecycleKind, LifecycleOutcome, result_code, success, usage};
+use crate::progress::Reporter;
 use crate::service::{
     BackgroundOutput, ServiceCommand, StopStyle, ensure_command, ensure_project_environment,
     start_process, stop_process,
@@ -157,11 +158,13 @@ fn run_database<W: Write>(
         "start" => ("Starting db", "Started db"),
         _ => ("Stopping db", "Stopped db"),
     };
-    line(out, before)?;
+    let mut progress = Reporter::new(out);
+    // Flushed before the infra command inherits the stream.
+    progress.line(before).map_err(error::legacy)?;
     if !command.status().is_ok_and(|status| status.success()) {
         return Err(format!("failed to {action} db."));
     }
-    line(out, after)
+    progress.line(after).map_err(error::legacy)
 }
 
 fn stop_cloud_service<W: Write>(

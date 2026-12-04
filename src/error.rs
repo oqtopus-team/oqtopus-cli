@@ -11,6 +11,7 @@
 
 use std::io;
 
+use crate::progress::ProgressError;
 use crate::text::Report;
 
 #[derive(Debug, thiserror::Error)]
@@ -18,6 +19,8 @@ pub(crate) enum Error {
     /// A message from code not yet migrated to typed errors, rendered verbatim.
     #[error("{0}")]
     Legacy(String),
+    #[error(transparent)]
+    Progress(#[from] ProgressError),
     /// Writing the final result of a command failed.
     #[error("failed to write {what}: {cause}")]
     WriteResult {
@@ -38,7 +41,7 @@ impl Error {
     /// The lines a report prints after the message, each on its own line.
     pub(crate) fn hint(&self) -> Vec<String> {
         match self {
-            Error::Legacy(_) | Error::WriteResult { .. } => Vec::new(),
+            Error::Legacy(_) | Error::Progress(_) | Error::WriteResult { .. } => Vec::new(),
             #[cfg(test)]
             Error::Hinted { hint, .. } => hint.iter().map(|&line| line.to_owned()).collect(),
         }
@@ -55,13 +58,6 @@ impl From<String> for Error {
 ///
 /// The outermost [`crate::text::write_error`] adds the `Error: ` prefix, the trailing newline, and
 /// the flush exactly once, so the result must not contain them.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used once a migrated module is called from legacy code"
-    )
-)]
 pub(crate) fn legacy(error: impl Into<Error>) -> String {
     Report(&error.into()).to_string()
 }
@@ -71,6 +67,7 @@ mod tests {
     use std::error::Error as _;
 
     use super::*;
+    use crate::progress::Reporter;
     use crate::text::write_error;
 
     fn hinted() -> Error {
@@ -126,5 +123,32 @@ mod tests {
             cause.downcast_ref::<io::Error>().map(io::Error::kind),
             Some(io::ErrorKind::BrokenPipe)
         );
+    }
+
+    #[test]
+    fn a_progress_failure_keeps_its_cause_and_text_through_legacy() {
+        let mut full: &mut [u8] = &mut [];
+        let progress = Reporter::new(&mut full)
+            .line("Started core (PID 1)")
+            .expect_err("a full sink fails");
+        let cause = progress.source().expect("cause").to_string();
+
+        let error = Error::from(progress);
+        assert!(matches!(error, Error::Progress(_)));
+        assert!(error.hint().is_empty());
+        assert_eq!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .map(io::Error::kind),
+            Some(io::ErrorKind::WriteZero)
+        );
+
+        let direct = written(&error);
+        assert_eq!(
+            direct,
+            format!("Error: failed to write progress: {cause}\n")
+        );
+        assert_eq!(written(&Error::from(legacy(error))), direct);
     }
 }

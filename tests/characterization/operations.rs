@@ -181,6 +181,51 @@ fn backend_build_streams_docker_output_in_order() {
 }
 
 #[test]
+fn build_progress_is_on_the_stream_before_docker_inherits_it() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::Backend,
+        &[("engine_version", "v1.2.3")],
+    );
+    let release = context
+        .root()
+        .join("xdg-data/oqtopus/backend/releases/engine-v1.2.3");
+    for project in ["core", "combiner", "estimator", "mitigator"] {
+        fs::create_dir_all(release.join(project).join(".venv")).unwrap();
+    }
+    fs::create_dir_all(release.join("sse_runtime")).unwrap();
+    fs::write(release.join("sse_runtime/Dockerfile"), "FROM scratch\n").unwrap();
+    fs::create_dir_all(context.work_dir().join("config")).unwrap();
+    fs::write(
+        context.work_dir().join("config/.env"),
+        "SSE_CONTAINER_IMAGE='example/sse:1'\n",
+    )
+    .unwrap();
+    // Records, at the moment docker starts, what the CLI has already written to the shared stdout.
+    context.write_executable(
+        "docker",
+        "#!/bin/sh\nroot=$(dirname \"$0\")/..\ncat \"$root/stdout\" > \"$root/seen\"\necho 'docker output'\n",
+    );
+    let stdout = fs::File::create(context.root().join("stdout")).expect("create stdout file");
+
+    let status = context
+        .rust_command(["backend", "build", "sse-runtime"])
+        .stdout(stdout)
+        .status()
+        .expect("build sse-runtime");
+
+    assert!(status.success());
+    assert_eq!(
+        fs::read_to_string(context.root().join("seen")).expect("read docker observation"),
+        "Building sse_runtime Docker image as example/sse:1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(context.root().join("stdout")).expect("read stdout"),
+        "Building sse_runtime Docker image as example/sse:1\ndocker output\nBuilt sse_runtime Docker image: example/sse:1\n"
+    );
+}
+
+#[test]
 fn backend_engine_install_syncs_every_project_and_can_skip_the_image_build() {
     let context = TestContext::new();
     context.create_environment(EnvironmentTemplate::Backend, &[]);

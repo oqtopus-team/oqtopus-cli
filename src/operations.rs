@@ -9,6 +9,7 @@ use std::process::Command;
 
 use crate::archive::extract_github_archive;
 use crate::environment::Environment;
+use crate::error;
 use crate::metadata::{set_metadata_value, unset_metadata_value};
 use crate::progress::Reporter;
 use crate::remote::{fetch_remote_tags, fetch_url, remote_refs_url, resolve_branch_commit};
@@ -99,20 +100,21 @@ pub(crate) fn install_release<W: Write>(
         .join(format!("{}-{version}", component.name));
 
     if component_complete(component.kind, &target) {
-        progress(
-            reporter,
-            format!(
+        reporter
+            .line(format!(
                 "{} {version} is already installed; reusing {}",
                 component.name,
                 target.display()
-            ),
-        )?;
+            ))
+            .map_err(error::legacy)?;
     } else {
         if path_exists(&target) {
-            progress(
-                reporter,
-                format!("Removing incomplete installation: {}", target.display()),
-            )?;
+            reporter
+                .line(format!(
+                    "Removing incomplete installation: {}",
+                    target.display()
+                ))
+                .map_err(error::legacy)?;
             remove_path(&target).map_err(|error| {
                 format!(
                     "failed to remove incomplete installation {}: {error}",
@@ -120,7 +122,9 @@ pub(crate) fn install_release<W: Write>(
                 )
             })?;
         }
-        progress(reporter, format!("Installing {} {version}", component.name))?;
+        reporter
+            .line(format!("Installing {} {version}", component.name))
+            .map_err(error::legacy)?;
         download_release(component, &version, &target)?;
         sync_component(component, &version, &target, reporter)?;
     }
@@ -145,13 +149,12 @@ fn install_branch<W: Write>(
     ensure_command("uv")?;
     let target = environment.root.join(component.name);
     if path_exists(&target) {
-        progress(
-            reporter,
-            format!(
+        reporter
+            .line(format!(
                 "Removing existing branch installation: {}",
                 target.display()
-            ),
-        )?;
+            ))
+            .map_err(error::legacy)?;
         remove_path(&target).map_err(|error| {
             format!(
                 "failed to remove existing branch installation {}: {error}",
@@ -159,10 +162,12 @@ fn install_branch<W: Write>(
             )
         })?;
     }
-    progress(
-        reporter,
-        format!("Downloading {} from branch '{branch}'", component.name),
-    )?;
+    reporter
+        .line(format!(
+            "Downloading {} from branch '{branch}'",
+            component.name
+        ))
+        .map_err(error::legacy)?;
     let sha = resolve_branch_commit(component.repository, branch).map_err(|_| {
         format!(
             "failed to resolve branch '{branch}' for {}.",
@@ -209,16 +214,15 @@ fn finish_install<W: Write>(
 ) -> Result<(), String> {
     if component.kind == ComponentKind::Engine {
         if skip_sse_build {
-            progress(reporter, skip_build_message)?;
+            reporter.line(skip_build_message).map_err(error::legacy)?;
         } else {
             build_sse_runtime(environment, target, reporter)?;
         }
     }
     set_binding(environment, component.binding_key, version)?;
-    progress(
-        reporter,
-        format!("Bound {}={version}", component.binding_key),
-    )
+    reporter
+        .line(format!("Bound {}={version}", component.binding_key))
+        .map_err(error::legacy)
 }
 
 /// Removes one installed component, and for a branch checkout its metadata binding as well.
@@ -255,7 +259,9 @@ pub(crate) fn uninstall<W: Write>(
         unset_metadata_value(&environment.root.join(".metadata"), component.binding_key)
             .map_err(|error| format!("failed to update .metadata: {error}"))?;
     }
-    progress(reporter, format!("Removed {}", target.display()))
+    reporter
+        .line(format!("Removed {}", target.display()))
+        .map_err(error::legacy)
 }
 
 fn resolve_latest(repository: &str) -> Result<String, String> {
@@ -326,6 +332,7 @@ fn sync_component<W: Write>(
 }
 
 fn run_uv<W: Write>(target: &Path, reporter: &mut Reporter<'_, W>) -> Result<(), ()> {
+    // uv inherits the stream: nothing written before it may appear after its output.
     reporter.flush().map_err(|_| ())?;
     let status = Command::new("uv")
         .args(["sync", "--frozen", "--no-dev", "--project"])
@@ -356,13 +363,11 @@ pub(crate) fn build_sse_runtime<W: Write>(
     let uid = unsafe { libc::getuid() };
     // SAFETY: as above.
     let gid = unsafe { libc::getgid() };
-    progress(
-        reporter,
-        format!("Building sse_runtime Docker image as {image}"),
-    )?;
     reporter
-        .flush()
-        .map_err(|error| format!("failed to write progress: {error}"))?;
+        .line(format!("Building sse_runtime Docker image as {image}"))
+        .map_err(error::legacy)?;
+    // docker inherits the stream: nothing written before it may appear after its output.
+    reporter.flush().map_err(error::legacy)?;
     let status = Command::new("docker")
         .arg("build")
         .arg(&runtime)
@@ -379,7 +384,9 @@ pub(crate) fn build_sse_runtime<W: Write>(
     if !status.success() {
         return Err("failed to build sse_runtime Docker image.".into());
     }
-    progress(reporter, format!("Built sse_runtime Docker image: {image}"))
+    reporter
+        .line(format!("Built sse_runtime Docker image: {image}"))
+        .map_err(error::legacy)
 }
 
 /// Reads one `KEY=value` setting from an environment's `config/.env`.
@@ -464,15 +471,6 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
     } else {
         fs::remove_dir_all(path)
     }
-}
-
-fn progress<W: Write>(
-    reporter: &mut Reporter<'_, W>,
-    message: impl std::fmt::Display,
-) -> Result<(), String> {
-    reporter
-        .line(message)
-        .map_err(|error| format!("failed to write progress: {error}"))
 }
 
 pub(crate) fn success() -> OperationOutcome {

@@ -13,6 +13,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use crate::error;
+use crate::progress::Reporter;
+
 /// Observed process state for one managed service.
 pub(crate) struct ServiceStatus {
     pub(crate) name: &'static str,
@@ -210,13 +213,15 @@ pub(crate) fn start_process<W: Write, F>(
 where
     F: FnOnce() -> Result<ServiceCommand, String>,
 {
+    let mut progress = Reporter::new(out);
     let lock = StartLock::acquire(root, service)?;
     let pid_file = root.join("pids").join(format!("{service}.pid"));
     if let Some(pid) = running_pid(&pid_file) {
-        line(
-            out,
-            format!("{service} is already running (PID {pid}); skipping."),
-        )?;
+        progress
+            .line(format!(
+                "{service} is already running (PID {pid}); skipping."
+            ))
+            .map_err(error::legacy)?;
         return Ok(0);
     }
     if pid_file.is_file() {
@@ -275,8 +280,7 @@ where
         }
     }
 
-    out.flush()
-        .map_err(|error| format!("failed to write progress: {error}"))?;
+    progress.flush().map_err(error::legacy)?;
     let pid_record = fs::File::create(&pid_file)
         .map_err(|error| format!("failed to write PID file: {error}"))?;
     let pid_descriptor = pid_record.as_raw_fd();
@@ -299,7 +303,9 @@ where
 
     if foreground {
         drop(lock);
-        line(out, format!("Started {service} in foreground (PID {pid})"))?;
+        progress
+            .line(format!("Started {service} in foreground (PID {pid})"))
+            .map_err(error::legacy)?;
         let status = child
             .wait()
             .map_err(|error| format!("failed to wait for '{service}': {error}"))?;
@@ -321,7 +327,9 @@ where
         };
         return Err(message);
     }
-    line(out, format!("Started {service} (PID {pid})"))?;
+    progress
+        .line(format!("Started {service} (PID {pid})"))
+        .map_err(error::legacy)?;
     drop(lock);
     Ok(0)
 }
@@ -390,7 +398,7 @@ pub(crate) fn stop_process<W: Write>(
             StopStyle::Backend | StopStyle::Manager => format!("{service}: Stopped"),
             StopStyle::CloudLocal => format!("{service} is not running."),
         };
-        return line(out, message);
+        return Reporter::new(out).line(message).map_err(error::legacy);
     };
 
     // SAFETY: a positive PID was parsed from the service's PID file and SIGTERM is valid.
@@ -411,7 +419,7 @@ pub(crate) fn stop_process<W: Write>(
                 StopStyle::CloudLocal => format!("Stopped {service} (PID {pid})"),
                 StopStyle::Backend | StopStyle::Manager => format!("Stopped {service}"),
             };
-            return line(out, message);
+            return Reporter::new(out).line(message).map_err(error::legacy);
         }
     }
     Err(match style {
@@ -491,12 +499,6 @@ fn running_pid_text(path: &Path) -> Option<u32> {
         .trim_end_matches('\n')
         .parse()
         .ok()
-}
-
-fn line(out: &mut impl Write, message: impl std::fmt::Display) -> Result<(), String> {
-    writeln!(out, "{message}").map_err(|error| format!("failed to write progress: {error}"))?;
-    out.flush()
-        .map_err(|error| format!("failed to write progress: {error}"))
 }
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
