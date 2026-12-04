@@ -8,7 +8,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::harness::{EnvironmentTemplate, REMOTE_REFS_FIXTURE, TestContext};
+use crate::harness::{
+    EnvironmentTemplate, REMOTE_REFS_FIXTURE, TestContext, assert_written, stderr,
+};
 
 const BACKEND_SERVICES: [&str; 7] = [
     "core",
@@ -640,5 +642,141 @@ fn backend_device_status_ignores_arguments_after_a_valid_action() {
     assert_eq!(
         fs::read(status_file).expect("read device status"),
         b"active\n"
+    );
+}
+
+fn bypasses_file_permissions() -> bool {
+    // SAFETY: geteuid has no arguments or memory-safety preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Asserts that `args` fails with status 1, writing nothing on stdout and exactly `report` on
+/// stderr.
+fn assert_fails(context: &TestContext, args: &[&str], report: impl Into<String>) {
+    assert_written(
+        &args.join(" "),
+        || context.rust_command(args),
+        1,
+        &[stderr(report)],
+    );
+}
+
+fn device_status_context(contents: &[u8]) -> (TestContext, std::path::PathBuf) {
+    let context = TestContext::new();
+    context.create_environment(EnvironmentTemplate::Backend, &[]);
+    let gateway = context.work_dir().join("config/gateway");
+    fs::create_dir_all(&gateway).expect("create gateway config directory");
+    let status_file = gateway.join("device_status");
+    fs::write(&status_file, contents).expect("write device status");
+    (context, status_file)
+}
+
+#[test]
+fn backend_device_status_reports_an_unreadable_status_file() {
+    let (context, _) = device_status_context(b"\xff\n");
+
+    assert_fails(
+        &context,
+        &["backend", "device-status", "show"],
+        "Error: failed to read device status file: stream did not contain valid UTF-8\n",
+    );
+}
+
+#[test]
+fn backend_device_status_reports_an_unwritable_status_file() {
+    if bypasses_file_permissions() {
+        return;
+    }
+    let (context, status_file) = device_status_context(b"inactive\n");
+    fs::set_permissions(&status_file, Permissions::from_mode(0o444))
+        .expect("make device status read-only");
+
+    assert_fails(
+        &context,
+        &["backend", "device-status", "active"],
+        "Error: failed to write device status file: Permission denied (os error 13)\n",
+    );
+    assert_eq!(
+        fs::read(&status_file).expect("read unchanged device status"),
+        b"inactive\n"
+    );
+}
+
+#[test]
+fn backend_install_rejects_unsupported_options() {
+    let context = TestContext::new();
+    context.create_environment(EnvironmentTemplate::Backend, &[]);
+
+    assert_fails(
+        &context,
+        &["backend", "install", "gateway", "--offline"],
+        "Error: unknown install option: --offline\n",
+    );
+    assert_fails(
+        &context,
+        &["backend", "install", "gateway", "--skip-sse-build"],
+        "Error: --skip-sse-build is only supported for 'engine' and 'all'.\n",
+    );
+}
+
+#[test]
+fn backend_build_rejects_a_missing_or_incomplete_engine() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::Backend,
+        &[("engine_version", "v1.2.3")],
+    );
+    let release = context
+        .root()
+        .join("xdg-data/oqtopus/backend/releases/engine-v1.2.3");
+
+    assert_fails(
+        &context,
+        &["backend", "build", "sse-runtime"],
+        format!(
+            "Error: installed engine release not found: {}\n",
+            release.display()
+        ),
+    );
+
+    fs::create_dir_all(&release).expect("create engine release without environments");
+    assert_fails(
+        &context,
+        &["backend", "build", "sse-runtime"],
+        "Error: engine v1.2.3 is not completely installed in this backend environment.\n",
+    );
+}
+
+#[test]
+fn backend_start_all_rejects_foreground() {
+    let context = TestContext::new();
+    context.create_environment(EnvironmentTemplate::Backend, &[]);
+
+    assert_fails(
+        &context,
+        &["backend", "start", "all", "--foreground"],
+        "Error: oqtopus backend start all does not support --foreground. Start one service at a time in foreground mode.\n",
+    );
+}
+
+#[test]
+fn backend_start_reports_a_missing_release_directory() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::Backend,
+        &[("engine_version", "v1.2.3")],
+    );
+    context.write_executable("uv", b"#!/bin/sh\nexit 0\n");
+    let project = context
+        .root()
+        .join("xdg-data/oqtopus/backend/releases/engine-v1.2.3/core");
+
+    assert_fails(
+        &context,
+        &["backend", "start", "core"],
+        format!(
+            "Error: cannot start 'core'. Installed release directory not found: {}\n",
+            project.display()
+        ),
     );
 }

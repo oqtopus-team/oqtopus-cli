@@ -3,9 +3,9 @@
 use std::io;
 
 use crate::backend::{
-    backend_build, backend_device_status, backend_info, backend_install, backend_restart,
-    backend_start, backend_status, backend_stop, backend_uninstall, backend_update,
-    backend_versions,
+    BackendError, backend_build, backend_device_status, backend_info, backend_install,
+    backend_restart, backend_start, backend_status, backend_stop, backend_uninstall,
+    backend_update, backend_versions,
 };
 use crate::cloud_local::{
     cloud_local_info, cloud_local_install, cloud_local_restart, cloud_local_start,
@@ -163,30 +163,25 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Route::BackendHelp => text::write_backend_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
             .map_err(write_failed("backend help")),
-        Route::BackendUnknown => Err(Error::from(format!("unknown backend command: {}", args[1]))),
-        Route::BackendInfo => backend_info(command_args)
-            .map_err(Error::from)
-            .and_then(|info| {
-                text::write_backend_info(&mut io::stdout().lock(), &info)
-                    .map(|()| EXIT_SUCCESS)
-                    .map_err(write_failed("backend info"))
-            }),
-        Route::BackendStatus => {
-            backend_status(command_args)
-                .map_err(Error::from)
-                .and_then(|status| {
-                    text::write_backend_status(&mut io::stdout().lock(), &status)
-                        .map(|()| EXIT_SUCCESS)
-                        .map_err(write_failed("backend status"))
-                })
+        Route::BackendUnknown => Err(BackendError::UnknownCommand {
+            command: args[1].clone(),
         }
-        Route::BackendDeviceStatus => backend_device_status(command_args)
-            .map_err(Error::from)
-            .and_then(|status| {
-                text::write_backend_device_status(&mut io::stdout().lock(), &status)
-                    .map(|()| status.exit_code())
-                    .map_err(write_failed("backend device status"))
-            }),
+        .into()),
+        Route::BackendInfo => backend_info(command_args).and_then(|info| {
+            text::write_backend_info(&mut io::stdout().lock(), &info)
+                .map(|()| EXIT_SUCCESS)
+                .map_err(write_failed("backend info"))
+        }),
+        Route::BackendStatus => backend_status(command_args).and_then(|status| {
+            text::write_backend_status(&mut io::stdout().lock(), &status)
+                .map(|()| EXIT_SUCCESS)
+                .map_err(write_failed("backend status"))
+        }),
+        Route::BackendDeviceStatus => backend_device_status(command_args).and_then(|status| {
+            text::write_backend_device_status(&mut io::stdout().lock(), &status)
+                .map(|()| status.exit_code())
+                .map_err(write_failed("backend device status"))
+        }),
         Route::BackendVersions => backend_versions(command_args).and_then(|result| {
             text::write_versions(&mut io::stdout().lock(), &result)
                 .map(|()| result.exit_code())
