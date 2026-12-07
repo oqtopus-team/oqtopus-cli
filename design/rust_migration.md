@@ -284,6 +284,25 @@ The downstream consumer boundary is not relaxed by this step.
 [Error handling](error.md) defines the target. It is reached in two stages,
 with `clap` between them.
 
+**Stage 1 prerequisite.** Before changing any error types, land a separate PR
+with characterization tests that run the current CLI. For each failure below,
+assert exit status 1 and the complete stdout and stderr bytes, including any
+progress, the `Error: ` prefix on stderr, and trailing newlines.
+
+- **Spawn failure.** Make the manager command fail to execute. The error reads
+  `failed to start 'manager'. The process exited immediately.`
+- **Immediate background exit.** Let the command start and exit before the
+  startup check. Cover both manager (`failed to start manager.`, no quotes)
+  and a backend service (`failed to start 'core'.`). Both messages end with
+  `The process exited immediately.`
+- **Stop timeout.** Keep the service alive for five seconds after TERM. Cover
+  the backend/manager wording (`failed to stop '{service}'. The process did not exit within 5 seconds after TERM was sent.`)
+  and the cloud-local wording (`{service} (PID {pid}) did not stop within 5 seconds.`).
+- **Concurrent start.** Hold the start guard while a second CLI tries to
+  start the service. Cover a live owner PID and an unavailable owner PID.
+  The message ends with `already in progress (PID {pid}).` and
+  `already in progress.`, respectively.
+
 **Stage 1, before `clap`: types only, identical output.** Replace every
 `String` and `()` error with typed errors. Every cause is a `#[source]` from
 the start, so tests can check that it is reachable. Meanwhile each variant's

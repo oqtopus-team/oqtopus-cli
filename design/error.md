@@ -56,7 +56,7 @@ when the caller wrote the message. That kept the port simple, but:
 | Aggregate | `error::Error` at the command boundary: one transparent variant per module error type, plus `WriteResult` |
 | Context | Fields of the variant, set with `map_err` at the call site; no blanket `From<io::Error>` |
 | Causes | Always exposed through `source()`, as a `#[source] cause` field |
-| Report | `text::write_error`: `Error: ` + message + each cause after `": "` + hint lines + newline + flush, with control characters escaped |
+| Report | `text::write_error`: `Error: ` + message + each cause after `": "` + hint lines + newline + flush, with LF, CR, and ESC escaped |
 | Exit status | 1 for every command failure |
 | Not adopted | `anyhow`, `snafu`, `miette`, `color-eyre`, backtraces, error codes |
 
@@ -145,7 +145,7 @@ impl PendingStart {
 }
 
 // manager
-let pending = match service::prepare_start(root, "manager")? {
+let pending = match service::prepare_start(root, "manager").map_err(Error::Start)? {
     StartPreparation::AlreadyRunning { pid } => {
         // The shared line helper in `lifecycle` writes the skip line with `pid`; return success.
     }
@@ -244,8 +244,8 @@ pub(crate) fn write_error(out: &mut impl Write, error: &Error) -> io::Result<()>
 }
 ```
 
-`Escaped` is a `Display` adapter that replaces control characters in what it
-wraps, without building an intermediate `String`. `Report` has the shape of
+`Escaped` is a `Display` adapter that writes directly to the formatter
+without building an intermediate `String`. `Report` has the shape of
 `std::error::Report`, and `Report(&error).to_string()` gives the same text
 without the prefix and newline.
 
@@ -255,9 +255,21 @@ Every cause is printed, even if its parent's text happens to contain it.
 Every piece is escaped because any of them can contain text from outside the
 program: a service name from argv, a version or URL, a path from `.metadata`,
 or an archive entry name quoted by `tar`. Escaping happens only here, so no
-variant escapes its own fields and nothing is escaped twice. `Escaped`
-replaces control characters only, not backslashes or quotes. The only line
-breaks in a report are the one before each hint line and the final newline.
+variant escapes its own fields and nothing is escaped twice. In Stage 2,
+`Escaped` uses the following literal output for three input characters:
+
+| Input | Output | Reason |
+| --- | --- | --- |
+| LF (U+000A) | `\n` | Keep the message on one Manager progress line. |
+| CR (U+000D) | `\r` | Keep the terminal cursor from returning to the start of the line. |
+| ESC (U+001B) | `\u{1b}` | Keep embedded ESC sequences from changing the terminal display. |
+
+All other characters pass through verbatim, including TAB, the remaining C0
+controls, DEL, C1 controls, backslashes, and quotes. An input backslash followed
+by `n` therefore displays exactly like an input LF. This ambiguity is
+intentional because the Manager displays the report as text for the user.
+`Report` writes its own LF before each hint line, and `write_error` writes
+the final LF.
 
 If writing the report itself fails, the error is dropped: there is nowhere left
 to report it.
@@ -309,8 +321,9 @@ it could be replaced by hand-written impls without touching callers.
   text, and check that a cause is reachable through `source()`. This is
   independent of what the report prints.
 - **`write_error`** is tested for a single error, a chain, a transparent
-  wrapper, a hint, a line feed or ESC in a top-level message, a cause, and a
-  hint line, and the flush.
+  wrapper, a hint, and the flush. Stage 2 tests pin the three escape spellings
+  and check that escaping applies to the message, each cause, and each hint
+  line. They also cover literal `\n`, TAB, DEL, and a C1 character.
 - **Hints survive.** Nothing stops an error with a hint from being wrapped as a
   cause, which would drop the hint, so every hint is pinned through a command
   that reports it.
