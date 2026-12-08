@@ -1,6 +1,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -303,6 +304,96 @@ impl TestContext {
             .env("TZ", "UTC")
             .stdin(Stdio::null());
     }
+}
+
+/// One piece of a command's expected output, and the stream it is written to.
+pub struct Written {
+    stderr: bool,
+    text: String,
+}
+
+/// Output expected on stdout; see [`assert_written`].
+pub fn stdout(text: impl Into<String>) -> Written {
+    Written {
+        stderr: false,
+        text: text.into(),
+    }
+}
+
+/// Output expected on stderr; see [`assert_written`].
+pub fn stderr(text: impl Into<String>) -> Written {
+    Written {
+        stderr: true,
+        text: text.into(),
+    }
+}
+
+/// Asserts that the command built by `command` exits with `code` and writes `expected`, both in
+/// order and each piece to its own stream. `case` names the command in failure messages.
+///
+/// One run cannot show both, so the command runs twice and must behave the same each time:
+///
+/// - With stdout and stderr on one pipe, the output must be `expected` in order. This is what a
+///   terminal, a `2>&1` redirection, or the Manager's streamed commands show. It cannot tell
+///   which stream a piece was written to.
+/// - With separate streams, stdout and stderr must each hold their own pieces. This is what the
+///   Manager's captured commands read. It cannot tell the order between the streams.
+pub fn assert_written(
+    case: &str,
+    mut command: impl FnMut() -> Command,
+    code: i32,
+    expected: &[Written],
+) {
+    let text = |stderr: Option<bool>| -> String {
+        expected
+            .iter()
+            .filter(|written| stderr.is_none_or(|stderr| written.stderr == stderr))
+            .map(|written| written.text.as_str())
+            .collect()
+    };
+
+    let (merged_code, merged) = run_merged(command());
+    assert_eq!(merged_code, Some(code), "{case}: exit status with one pipe");
+    assert_eq!(merged, text(None), "{case}: order with one pipe");
+
+    let output = command()
+        .output()
+        .expect("run command with separate streams");
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{case}: exit status with two pipes"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("UTF-8 stdout"),
+        text(Some(false)),
+        "{case}: stdout"
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).expect("UTF-8 stderr"),
+        text(Some(true)),
+        "{case}: stderr"
+    );
+}
+
+/// Runs `command` with stdout and stderr on one pipe, and returns its exit code and everything
+/// written to the pipe in the order it was written.
+fn run_merged(mut command: Command) -> (Option<i32>, String) {
+    let (mut reader, writer) = io::pipe().expect("create merged output pipe");
+    let stderr = writer.try_clone().expect("share merged output pipe");
+    let mut child = command
+        .stdout(writer)
+        .stderr(stderr)
+        .spawn()
+        .expect("run command with merged output");
+    // The command holds the parent's write ends; close them so the read ends at the child's exit.
+    drop(command);
+    let mut output = String::new();
+    reader
+        .read_to_string(&mut output)
+        .expect("read merged output");
+    let status = child.wait().expect("wait for command with merged output");
+    (status.code(), output)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
