@@ -1,18 +1,17 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::harness::{EnvironmentTemplate, TestContext};
+use crate::harness::{ChildGuard, PROCESS_TIMEOUT, TestContext};
 
-const PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[test]
 fn stop_succeeds_when_foreground_cleanup_removes_the_pid_file() {
-    let context = manager_context();
+    let context = TestContext::with_installed_manager();
     let trace = context.root().join("uv-invocations");
     let mut cleanup = ServiceCleanup::new(&context, &trace);
     install_long_running_uv(&context);
@@ -30,7 +29,7 @@ fn stop_succeeds_when_foreground_cleanup_removes_the_pid_file() {
 
 #[test]
 fn simultaneous_starts_launch_the_service_once() {
-    let context = manager_context();
+    let context = TestContext::with_installed_manager();
     let trace = context.root().join("uv-invocations");
     let mut service_cleanup = ServiceCleanup::new(&context, &trace);
     install_long_running_uv(&context);
@@ -56,7 +55,7 @@ fn simultaneous_starts_launch_the_service_once() {
 
 #[test]
 fn killed_startup_caller_releases_lock_and_preserves_the_started_service() {
-    let context = manager_context();
+    let context = TestContext::with_installed_manager();
     let trace = context.root().join("uv-invocations");
     let ready = context.root().join("uv-ready");
     let mut service_cleanup = ServiceCleanup::new(&context, &trace);
@@ -70,11 +69,7 @@ fn killed_startup_caller_releases_lock_and_preserves_the_started_service() {
         ready.is_file()
     });
     assert!(
-        interrupted
-            .child
-            .try_wait()
-            .expect("inspect startup CLI")
-            .is_none(),
+        interrupted.is_running(),
         "startup CLI exited before the crash could be simulated"
     );
 
@@ -105,7 +100,7 @@ fn killed_startup_caller_releases_lock_and_preserves_the_started_service() {
 
 #[test]
 fn pid_file_creation_failure_does_not_launch_uv_and_allows_retry() {
-    let context = manager_context();
+    let context = TestContext::with_installed_manager();
     let trace = context.root().join("uv-invocations");
     let mut service_cleanup = ServiceCleanup::new(&context, &trace);
     install_long_running_uv(&context);
@@ -144,7 +139,7 @@ fn leftover_start_lock_directories_do_not_prevent_startup() {
         Some("2147483647\n"),
         Some(live_unrelated_pid.as_str()),
     ] {
-        let context = manager_context();
+        let context = TestContext::with_installed_manager();
         let trace = context.root().join("uv-invocations");
         let mut service_cleanup = ServiceCleanup::new(&context, &trace);
         install_long_running_uv(&context);
@@ -169,7 +164,7 @@ fn leftover_start_lock_directories_do_not_prevent_startup() {
 
 #[test]
 fn immediate_startup_failure_clears_pid_and_allows_retry() {
-    let context = manager_context();
+    let context = TestContext::with_installed_manager();
     let trace = context.root().join("uv-invocations");
     let state = context.root().join("uv-state");
     let mut service_cleanup = ServiceCleanup::new(&context, &trace);
@@ -200,16 +195,6 @@ fn immediate_startup_failure_clears_pid_and_allows_retry() {
 
     stop_manager(&context);
     service_cleanup.disarm();
-}
-
-fn manager_context() -> TestContext {
-    let context = TestContext::new();
-    context.create_environment(
-        EnvironmentTemplate::Manager,
-        &[("manager_version", "v1.2.3")],
-    );
-    context.create_installed_project("manager/releases/manager-v1.2.3");
-    context
 }
 
 fn install_long_running_uv(context: &TestContext) {
@@ -266,51 +251,6 @@ where
             "timed out waiting for {description}"
         );
         thread::sleep(POLL_INTERVAL);
-    }
-}
-
-struct ChildGuard {
-    child: Child,
-    finished: bool,
-}
-
-impl ChildGuard {
-    fn spawn(mut command: Command) -> Self {
-        let child = command.spawn().expect("spawn Rust CLI");
-        Self {
-            child,
-            finished: false,
-        }
-    }
-
-    fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("wait for Rust CLI") {
-                self.finished = true;
-                return status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Rust CLI did not exit within {timeout:?}"
-            );
-            thread::sleep(POLL_INTERVAL);
-        }
-    }
-
-    fn signal(&self, signal: libc::c_int) {
-        // SAFETY: `Child::id` is a positive PID belonging to this test's spawned process.
-        let result = unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
-        assert_eq!(result, 0, "failed to signal Rust CLI");
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 

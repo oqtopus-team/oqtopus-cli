@@ -5,6 +5,7 @@ compile_error!("the characterization suite needs `--features test-hooks`; use `m
 mod backend;
 mod cloud_local;
 mod completion;
+mod failure_output;
 mod harness;
 mod init;
 mod lifecycle;
