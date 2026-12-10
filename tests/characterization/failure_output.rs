@@ -4,25 +4,19 @@
 //! types cannot alter the prefix, wording, stream, or trailing newline unnoticed.
 
 use std::fs;
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Output, Stdio};
 
-use crate::harness::{EnvironmentTemplate, TestContext};
+use crate::harness::{ChildGuard, EnvironmentTemplate, PROCESS_TIMEOUT, TestContext};
 
 /// A PID that no process can hold: it is above every platform's PID limit.
 const UNUSED_PID: &str = "2147483647";
 
-/// How long a CLI that should fail at once may run before the test gives up on it.
-const CLI_TIMEOUT: Duration = Duration::from_secs(5);
-
 #[test]
 fn manager_spawn_failure_reports_an_immediate_exit() {
-    let context = manager_context();
+    let context = TestContext::with_installed_manager();
     // `uv` passes the PATH check, but exec fails because its interpreter does not exist.
     context.write_executable("uv", b"#!/nonexistent/oqtopus-test-interpreter\n");
 
@@ -44,7 +38,7 @@ fn manager_spawn_failure_reports_an_immediate_exit() {
 
 #[test]
 fn manager_immediate_background_exit_uses_unquoted_wording() {
-    let context = manager_context();
+    let context = TestContext::with_installed_manager();
     let started = install_exiting_uv(&context);
 
     let output = run_exiting_uv(&context, ["manager", "start"], &started);
@@ -54,7 +48,7 @@ fn manager_immediate_background_exit_uses_unquoted_wording() {
         "",
         "Error: failed to start manager. The process exited immediately.\n",
     );
-    assert!(!context.work_dir().join("pids/manager.pid").exists());
+    // PID file cleanup and the retry after this failure are covered in `process_recovery`.
 }
 
 #[test]
@@ -115,7 +109,7 @@ fn cloud_local_stop_timeout_names_the_pid() {
 
 #[test]
 fn concurrent_start_names_a_live_lock_owner() {
-    let context = manager_context();
+    let context = TestContext::with_installed_manager();
     let owner = std::process::id();
     let _guard = hold_start_guard(&context, Some(&format!("{owner}\n")));
 
@@ -134,7 +128,7 @@ fn concurrent_start_names_a_live_lock_owner() {
 fn concurrent_start_omits_an_unavailable_lock_owner() {
     let unused = format!("{UNUSED_PID}\n");
     for owner in [None, Some(unused.as_str())] {
-        let context = manager_context();
+        let context = TestContext::with_installed_manager();
         let _guard = hold_start_guard(&context, owner);
 
         let output = run_within_deadline(&context, ["manager", "start"]);
@@ -145,16 +139,6 @@ fn concurrent_start_omits_an_unavailable_lock_owner() {
             "Error: cannot start 'manager'. Another start operation is already in progress.\n",
         );
     }
-}
-
-fn manager_context() -> TestContext {
-    let context = TestContext::new();
-    context.create_environment(
-        EnvironmentTemplate::Manager,
-        &[("manager_version", "v1.2.3")],
-    );
-    context.create_installed_project("manager/releases/manager-v1.2.3");
-    context
 }
 
 /// Installs a `uv` that records that it ran, then exits with a failure status.
@@ -183,60 +167,26 @@ fn run_exiting_uv<const N: usize>(
     output
 }
 
-/// Runs the CLI, failing the test instead of hanging if it has not exited by [`CLI_TIMEOUT`].
+/// Runs the CLI, failing the test instead of hanging if it has not exited by [`PROCESS_TIMEOUT`].
 ///
 /// The caller may hold a lock the CLI wants; if the CLI waited for it, `Command::output` would
 /// wait for the CLI forever.
 fn run_within_deadline<const N: usize>(context: &TestContext, args: [&str; N]) -> Output {
-    let mut child = context
-        .rust_command(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn Rust CLI");
-    let deadline = Instant::now() + CLI_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for Rust CLI") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("Rust CLI did not exit within {CLI_TIMEOUT:?}");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    // The CLI has exited, and its few bytes of output fit in the pipe buffers.
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .read_to_end(&mut stdout)
-        .expect("read stdout");
-    child
-        .stderr
-        .take()
-        .expect("piped stderr")
-        .read_to_end(&mut stderr)
-        .expect("read stderr");
-    Output {
-        status,
-        stdout,
-        stderr,
-    }
+    let mut command = context.rust_command(args);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    ChildGuard::spawn(command).output_within(PROCESS_TIMEOUT)
 }
 
+/// Checks exit status 1 and every byte of both streams, which must be valid UTF-8.
 fn assert_failure(output: &Output, stdout: &str, stderr: &str) {
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), stdout);
-    assert_eq!(String::from_utf8_lossy(&output.stderr), stderr);
+    let text = |bytes: &[u8], stream: &str| {
+        String::from_utf8(bytes.to_vec())
+            .unwrap_or_else(|error| panic!("{stream} is not UTF-8: {error}"))
+    };
+    let actual_stderr = text(&output.stderr, "stderr");
+    assert_eq!(output.status.code(), Some(1), "stderr: {actual_stderr}");
+    assert_eq!(text(&output.stdout, "stdout"), stdout);
+    assert_eq!(actual_stderr, stderr);
 }
 
 /// Stops `service` while its recorded process ignores TERM, and checks the timeout report.
@@ -248,8 +198,8 @@ fn assert_stop_timeout(
 ) {
     let context = TestContext::new();
     context.create_environment(template, &[]);
-    let service_process = TermIgnoringProcess::spawn();
-    let pid = service_process.pid();
+    let service_process = spawn_term_ignoring_process();
+    let pid = service_process.id();
     let pids = context.work_dir().join("pids");
     fs::create_dir_all(&pids).expect("create PID fixture");
     let pid_file = pids.join(format!("{service}.pid"));
@@ -285,36 +235,21 @@ fn hold_start_guard(context: &TestContext, owner: Option<&str>) -> fs::File {
     guard
 }
 
-/// A live process that survives TERM, killed when dropped.
-struct TermIgnoringProcess(Child);
-
-impl TermIgnoringProcess {
-    fn spawn() -> Self {
-        let mut command = Command::new("sleep");
-        command
-            .arg("60")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // An ignored disposition survives exec, so `sleep` itself ignores TERM.
-        // SAFETY: the callback only invokes the async-signal-safe `signal` function.
-        unsafe {
-            command.pre_exec(|| {
-                libc::signal(libc::SIGTERM, libc::SIG_IGN);
-                Ok(())
-            });
-        }
-        Self(command.spawn().expect("spawn TERM-ignoring process"))
+/// Spawns a live process that survives TERM; the guard kills it when dropped.
+fn spawn_term_ignoring_process() -> ChildGuard {
+    let mut command = Command::new("sleep");
+    command
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // An ignored disposition survives exec, so `sleep` itself ignores TERM.
+    // SAFETY: the callback only invokes the async-signal-safe `signal` function.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            Ok(())
+        });
     }
-
-    fn pid(&self) -> u32 {
-        self.0.id()
-    }
-}
-
-impl Drop for TermIgnoringProcess {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+    ChildGuard::spawn(command)
 }
