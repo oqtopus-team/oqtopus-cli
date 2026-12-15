@@ -4,11 +4,18 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Gates the test-only HTTP fixture and clock-override hooks in `src/`, so they
 /// stay inert outside this harness. The hooks are compiled only with the `test-hooks` feature.
 const TEST_MODE: &str = "OQTOPUS_TEST_MODE";
+
+/// How long a process a test waits on may run before the test gives up on it.
+pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub const REMOTE_REFS_FIXTURE: &[u8] =
     b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n\
@@ -49,6 +56,17 @@ impl TestContext {
             root,
             work,
         }
+    }
+
+    /// A context with a manager environment pinned to `v1.2.3` and that release installed.
+    pub fn with_installed_manager() -> Self {
+        let context = Self::new();
+        context.create_environment(
+            EnvironmentTemplate::Manager,
+            &[("manager_version", "v1.2.3")],
+        );
+        context.create_installed_project("manager/releases/manager-v1.2.3");
+        context
     }
 
     pub fn create_environment(&self, template: EnvironmentTemplate, bindings: &[(&str, &str)]) {
@@ -304,6 +322,86 @@ impl TestContext {
             .env("TZ", "UTC")
             .stdin(Stdio::null());
     }
+}
+
+/// A spawned process that is killed and reaped if the test ends before the process exits.
+pub struct ChildGuard {
+    child: Child,
+    finished: bool,
+}
+
+impl ChildGuard {
+    pub fn spawn(mut command: Command) -> Self {
+        let child = command.spawn().expect("spawn child process");
+        Self {
+            child,
+            finished: false,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Returns whether the process has not exited yet, without waiting for it.
+    pub fn is_running(&mut self) -> bool {
+        let status = self.child.try_wait().expect("inspect child process");
+        self.finished |= status.is_some();
+        status.is_none()
+    }
+
+    /// Waits for the process to exit, failing the test if it is still running after `timeout`.
+    pub fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait for child process") {
+                self.finished = true;
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child process did not exit within {timeout:?}"
+            );
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Waits as [`Self::wait_for_exit`] does, then reads the piped stdout and stderr.
+    ///
+    /// The pipes are read only after the exit, so the output must fit in the pipe buffers, and
+    /// no process the child started may still hold them open.
+    pub fn output_within(mut self, timeout: Duration) -> Output {
+        let status = self.wait_for_exit(timeout);
+        Output {
+            status,
+            stdout: read_pipe(self.child.stdout.take()),
+            stderr: read_pipe(self.child.stderr.take()),
+        }
+    }
+
+    pub fn signal(&self, signal: libc::c_int) {
+        // SAFETY: `Child::id` is a positive PID belonging to this test's spawned process.
+        let result = unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
+        assert_eq!(result, 0, "failed to signal child process");
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Reads a pipe to its end; a stream that was not piped reads as empty.
+fn read_pipe(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes).expect("read child output");
+    }
+    bytes
 }
 
 /// One piece of a command's expected output, and the stream it is written to.
