@@ -39,6 +39,10 @@ Creates a local environment from the specified template. Template symbolic links
 must resolve within the copied template; escaping links and link cycles are
 rejected before copying or rendering files.
 
+The manager template sets `server.nodes_file` to `./config/nodes.yaml` in
+`config/config.yaml`. OQTOPUS Manager creates the node identity file on first
+startup. See [Manager Configuration](./manager-configuration.md) for details.
+
 By default, the template is fetched from the `main` branch of `oqtopus-cli`.
 Pass `--branch <branch>` to fetch it from a different branch instead — mainly
 useful for testing in-development templates.
