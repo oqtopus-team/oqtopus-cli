@@ -19,6 +19,8 @@ pub(crate) enum Error {
     /// A message from code not yet migrated to typed errors, rendered verbatim.
     #[error("{0}")]
     Legacy(String),
+    /// Writing or flushing progress output failed, for example because stdout was closed or
+    /// its file system is full.
     #[error(transparent)]
     Progress(#[from] ProgressError),
     /// Writing the final result of a command failed.
