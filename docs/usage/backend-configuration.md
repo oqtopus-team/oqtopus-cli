@@ -113,5 +113,16 @@ Notes:
 
 Each service has its own configuration directory under `config/`.
 
-Detailed configuration guidance will be added as the supported options are
-documented.
+### Engine Cloud Authentication
+
+The template sets `auth_mode` for both `job_repository` and
+`device_repository` in `config/core/config.yaml`. Both default to `api_key`.
+Set the API credentials with `JOB_REPOSITORY_API_KEY` and
+`DEVICE_REPOSITORY_API_KEY` as needed.
+
+To use OIDC client credentials, set `JOB_REPOSITORY_AUTH_MODE` and
+`DEVICE_REPOSITORY_AUTH_MODE` to `oidc` in `config/.env`. Set `OIDC_TOKEN_URL`
+and `OIDC_CLIENT_ID` there, along with `OIDC_SCOPE` if your identity provider
+requires a scope. Remove the empty `OIDC_CLIENT_SECRET=` entry and supply
+`OIDC_CLIENT_SECRET` in the environment that launches the CLI. Entries in
+`config/.env` override inherited values, including when an entry is empty.
