@@ -49,6 +49,10 @@ Notable settings:
   manages through its own web UI. This is a different concept from the
   `oqtopus-cli` environment created by `oqtopus init --template manager`. See
   [Manager Environment](./manager-environment.md) for the distinction.
+- `server.nodes_file` sets the path to the Manager node identity file. It
+  defaults to `./config/nodes.yaml`. OQTOPUS Manager creates the file on its first
+  startup and reuses it on subsequent starts. Keep the file across upgrades to
+  preserve the node ID.
 - `auth.provider` — defaults to `none` for local use. Set to `header` to read
   identity from a proxy-injected JWT header when running behind a reverse
   proxy or identity-aware proxy.

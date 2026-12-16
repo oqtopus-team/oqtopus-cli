@@ -80,8 +80,8 @@ that the current directory matches the `environment_root` recorded in `.metadata
 
 `config/config.yaml` and `config/logging.yaml` configure the manager process.
 See [Manager Configuration](./manager-configuration.md) for details, including
-the `environments/` directory and `config/environments.yaml` file that
-OQTOPUS Manager creates and manages on its own at runtime.
+the `environments/` directory and the `config/environments.yaml` and
+`config/nodes.yaml` files that OQTOPUS Manager creates at runtime.
 
 ## `assets/`
 
