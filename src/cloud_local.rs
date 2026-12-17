@@ -5,7 +5,9 @@ mod lifecycle;
 mod operations;
 mod versions;
 
-pub(crate) use lifecycle::{cloud_local_restart, cloud_local_start, cloud_local_stop};
+pub(crate) use lifecycle::{
+    CloudLocalStopError, cloud_local_restart, cloud_local_start, cloud_local_stop,
+};
 pub(crate) use operations::{cloud_local_install, cloud_local_uninstall, cloud_local_update};
 pub(crate) use versions::cloud_local_versions;
 

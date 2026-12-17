@@ -7,10 +7,10 @@ use crate::lifecycle::{
     LifecycleKind, LifecycleOutcome, result_code, success, usage, write_already_running,
 };
 use crate::process::{self, ensure_command};
-use crate::progress::Reporter;
+use crate::progress::{ProgressError, Reporter};
 use crate::service::{
-    BackgroundOutput, ServiceCommand, StartError, StartMode, StartPreparation, StopStyle,
-    ensure_project_environment, prepare_start, stop_process,
+    BackgroundOutput, ServiceCommand, StartError, StartMode, StartPreparation, StopError,
+    StopOutcome, ensure_project_environment, prepare_start, stop_process,
 };
 use crate::text::write_error;
 use std::io::Write;
@@ -65,8 +65,8 @@ pub(crate) fn cloud_local_stop<W: Write, E: Write>(
         let failed = stop_many_named(&environment, &STOP_ORDER, out, err);
         return Ok(result_code(failed as i32));
     }
-    validate_member(target, &SERVICES)?;
-    stop_cloud_service(&environment, target, out)?;
+    let service = validate_member(target, &SERVICES)?;
+    stop_cloud_service(&environment, service, out).map_err(error::legacy)?;
     Ok(success())
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn cloud_local_restart<W: Write, E: Write>(
         }
     } else {
         let service = validate_member(target, &SERVICES)?;
-        stop_cloud_service(&environment, target, out)?;
+        stop_cloud_service(&environment, service, out).map_err(error::legacy)?;
         start_cloud_service(&environment, service, false, out)?;
     }
     Ok(success())
@@ -200,32 +200,88 @@ fn run_database<W: Write>(
     progress.line(after).map_err(error::legacy)
 }
 
-fn stop_cloud_service<W: Write>(
-    environment: &NamedEnvironment,
-    service: &str,
-    out: &mut W,
-) -> Result<(), String> {
-    if service != DATABASE {
-        return stop_process(
-            &environment.environment.root,
-            service,
-            StopStyle::CloudLocal,
-            out,
-        );
-    }
-    run_database(environment, "stop", out)
+/// Stopping a cloud-local service failed in a way cloud-local words itself.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CloudLocalStopError {
+    #[error("failed to send TERM to {service} (PID {pid}).")]
+    Signal {
+        service: &'static str,
+        pid: u32,
+        #[source]
+        cause: StopError,
+    },
+    #[error("{service} (PID {pid}) did not stop within 5 seconds.")]
+    Timeout {
+        service: &'static str,
+        pid: u32,
+        #[source]
+        cause: StopError,
+    },
 }
 
+/// Words a shared stop failure for cloud-local; the others pass through unchanged.
+fn stop_failure(error: StopError) -> Error {
+    match error {
+        StopError::Signal { service, pid, .. } => CloudLocalStopError::Signal {
+            service,
+            pid,
+            cause: error,
+        }
+        .into(),
+        StopError::Timeout { service, pid, .. } => CloudLocalStopError::Timeout {
+            service,
+            pid,
+            cause: error,
+        }
+        .into(),
+        error => Error::Stop(error),
+    }
+}
+
+/// Stops `service`, an entry of [`SERVICES`].
+fn stop_cloud_service<W: Write>(
+    environment: &NamedEnvironment,
+    service: &'static str,
+    out: &mut W,
+) -> Result<(), Error> {
+    if service == DATABASE {
+        return run_database(environment, "stop", out).map_err(Error::Legacy);
+    }
+    let outcome = stop_process(&environment.environment.root, service).map_err(stop_failure)?;
+    write_stop_outcome(out, service, outcome)?;
+    Ok(())
+}
+
+/// Writes cloud-local's line for a stop that succeeded, which names the PID it stopped.
+fn write_stop_outcome<W: Write>(
+    out: &mut W,
+    service: &str,
+    outcome: StopOutcome,
+) -> Result<(), ProgressError> {
+    let mut progress = Reporter::new(out);
+    match outcome {
+        StopOutcome::NotRunning => progress.line(format_args!("{service} is not running.")),
+        StopOutcome::Stopped { pid } => {
+            progress.line(format_args!("Stopped {service} (PID {pid})"))
+        }
+    }
+}
+
+/// Stops `services` in order, reporting each failure on `err` and continuing.
+///
+/// Returns whether any service failed.
 fn stop_many_named<W: Write, E: Write>(
     environment: &NamedEnvironment,
-    services: &[&str],
+    services: &[&'static str],
     out: &mut W,
     err: &mut E,
 ) -> bool {
     let mut failed = false;
-    for service in services {
+    for &service in services {
         if let Err(error) = stop_cloud_service(environment, service, out) {
-            let _ = write_error(err, &Error::from(error));
+            // A report that cannot be written has nowhere else to go; the exit status still says
+            // that a service failed.
+            let _ = write_error(err, &error);
             failed = true;
         }
     }
@@ -278,5 +334,109 @@ mod tests {
         let expected = busy.to_string();
 
         assert_eq!(start_failure("worker", busy), expected);
+    }
+
+    fn signal_failure(service: &'static str) -> StopError {
+        StopError::Signal {
+            service,
+            pid: 123,
+            cause: std::io::Error::from_raw_os_error(libc::EPERM),
+        }
+    }
+
+    fn timeout(service: &'static str) -> StopError {
+        StopError::Timeout {
+            service,
+            pid: 123,
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    fn reported(error: &Error) -> String {
+        let mut out = Vec::new();
+        write_error(&mut out, error).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn written(service: &'static str, outcome: StopOutcome) -> String {
+        let mut out = Vec::new();
+        write_stop_outcome(&mut out, service, outcome).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn signal_and_timeout_failures_are_worded_by_the_domain_and_keep_their_cause() {
+        // The aggregate variant is transparent, so its source is the domain error's cause.
+        let signal = stop_failure(signal_failure("worker"));
+        assert!(matches!(
+            signal,
+            Error::CloudLocalStop(CloudLocalStopError::Signal {
+                service: "worker",
+                pid: 123,
+                ..
+            })
+        ));
+        assert_eq!(
+            reported(&signal),
+            "Error: failed to send TERM to worker (PID 123).\n"
+        );
+        assert!(matches!(
+            signal
+                .source()
+                .and_then(|cause| cause.downcast_ref::<StopError>()),
+            Some(StopError::Signal { pid: 123, .. })
+        ));
+
+        let timeout = stop_failure(timeout("worker"));
+        assert!(matches!(
+            timeout,
+            Error::CloudLocalStop(CloudLocalStopError::Timeout {
+                service: "worker",
+                pid: 123,
+                ..
+            })
+        ));
+        assert_eq!(
+            reported(&timeout),
+            "Error: worker (PID 123) did not stop within 5 seconds.\n"
+        );
+        assert!(matches!(
+            timeout
+                .source()
+                .and_then(|cause| cause.downcast_ref::<StopError>()),
+            Some(StopError::Timeout { pid: 123, .. })
+        ));
+    }
+
+    #[test]
+    fn other_stop_failures_pass_through_unchanged() {
+        let error = stop_failure(StopError::RemovePidFile {
+            path: "pids/worker.pid".into(),
+            cause: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        });
+
+        assert!(matches!(
+            error,
+            Error::Stop(StopError::RemovePidFile { .. })
+        ));
+        assert_eq!(
+            reported(&error),
+            format!(
+                "Error: failed to remove PID file: {}\n",
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+            )
+        );
+    }
+
+    #[test]
+    fn stop_outcomes_are_written_in_the_domain_wording() {
+        assert_eq!(
+            written("worker", StopOutcome::NotRunning),
+            "worker is not running.\n"
+        );
+        assert_eq!(
+            written("worker", StopOutcome::Stopped { pid: 123 }),
+            "Stopped worker (PID 123)\n"
+        );
     }
 }

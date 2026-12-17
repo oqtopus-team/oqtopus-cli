@@ -2,7 +2,9 @@
 //!
 //! Starting is split in two. [`prepare_start`] takes the start lock and runs the checks every
 //! domain shares; the domain then builds its command and hands it to [`PendingStart::spawn`].
-//! These functions return what happened and [`StartError`]; each domain words the outcome.
+//! Stopping is one call, [`stop_process`], which returns a [`StopOutcome`] or a [`StopError`].
+//! They write only lines that read the same for every domain; where domains describe an event
+//! differently, they return what happened and each domain words it.
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,7 +17,6 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use crate::error;
 use crate::process::{ChildError, ensure_command};
 use crate::progress::{ProgressError, Reporter};
 
@@ -125,13 +126,6 @@ pub(crate) enum StartMode {
     Foreground,
     /// The child is detached from the standard streams and must survive its first 200 ms.
     Background(BackgroundOutput),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum StopStyle {
-    Backend,
-    CloudLocal,
-    Manager,
 }
 
 /// Starting a managed service failed.
@@ -613,52 +607,109 @@ fn remove_pid_file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Stops one process-backed service using the wording of its command family.
-pub(crate) fn stop_process<W: Write>(
+/// How many times [`stop_process`] checks, one interval apart, whether a service exited after TERM.
+const STOP_POLLS: u32 = 5;
+/// The interval between the exit checks of [`stop_process`].
+const STOP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What [`stop_process`] found or did; each domain words it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StopOutcome {
+    /// No live process was recorded; a stale PID file, if any, was removed.
+    NotRunning,
+    /// The recorded process exited after TERM and its PID file was removed.
+    Stopped { pid: u32 },
+}
+
+/// Stopping a managed service failed.
+///
+/// [`StopError::Signal`] and [`StopError::Timeout`] are worded by each domain, which keeps this
+/// error as the cause; the other variants read the same for every domain.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StopError {
+    /// A PID file that names no live process could not be removed.
+    #[error("failed to remove stale PID file: {cause}")]
+    RemoveStalePidFile {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// TERM could not be sent to the recorded process.
+    #[error("failed to send TERM to PID {pid}")]
+    Signal {
+        service: &'static str,
+        pid: u32,
+        #[source]
+        cause: io::Error,
+    },
+    /// The process was still running when the stop timeout elapsed after TERM.
+    #[error("PID {pid} did not exit within {} seconds", .timeout.as_secs())]
+    Timeout {
+        service: &'static str,
+        pid: u32,
+        timeout: Duration,
+    },
+    /// The PID file of a process that exited after TERM could not be removed.
+    #[error("failed to remove PID file: {cause}")]
+    RemovePidFile {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+}
+
+/// Stops the process recorded for `service`: sends TERM and waits up to five seconds for it to
+/// exit.
+///
+/// Writes nothing; the caller words the outcome and the failures that read differently per domain.
+pub(crate) fn stop_process(root: &Path, service: &'static str) -> Result<StopOutcome, StopError> {
+    stop_process_polling(root, service, STOP_POLL_INTERVAL)
+}
+
+fn stop_process_polling(
     root: &Path,
-    service: &str,
-    style: StopStyle,
-    out: &mut W,
-) -> Result<(), String> {
+    service: &'static str,
+    interval: Duration,
+) -> Result<StopOutcome, StopError> {
     let pid_file = root.join("pids").join(format!("{service}.pid"));
     let Some(pid) = running_pid(&pid_file) else {
         if pid_file.is_file() {
-            remove_pid_file(&pid_file)
-                .map_err(|error| format!("failed to remove stale PID file: {error}"))?;
+            remove_pid_file(&pid_file).map_err(|cause| StopError::RemoveStalePidFile {
+                path: pid_file.clone(),
+                cause,
+            })?;
         }
-        let message = match style {
-            StopStyle::Backend | StopStyle::Manager => format!("{service}: Stopped"),
-            StopStyle::CloudLocal => format!("{service} is not running."),
-        };
-        return Reporter::new(out).line(message).map_err(error::legacy);
+        return Ok(StopOutcome::NotRunning);
     };
 
-    // SAFETY: a positive PID was parsed from the service's PID file and SIGTERM is valid.
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
-        return Err(match style {
-            StopStyle::Backend | StopStyle::Manager => {
-                format!("failed to stop '{service}'. Could not send TERM to PID {pid}.")
-            }
-            StopStyle::CloudLocal => format!("failed to send TERM to {service} (PID {pid})."),
-        });
-    }
-    for _ in 0..5 {
-        thread::sleep(Duration::from_secs(1));
+    send_term(service, pid)?;
+    for _ in 0..STOP_POLLS {
+        thread::sleep(interval);
         if running_pid(&pid_file).is_none() {
-            remove_pid_file(&pid_file)
-                .map_err(|error| format!("failed to remove PID file: {error}"))?;
-            let message = match style {
-                StopStyle::CloudLocal => format!("Stopped {service} (PID {pid})"),
-                StopStyle::Backend | StopStyle::Manager => format!("Stopped {service}"),
-            };
-            return Reporter::new(out).line(message).map_err(error::legacy);
+            remove_pid_file(&pid_file).map_err(|cause| StopError::RemovePidFile {
+                path: pid_file.clone(),
+                cause,
+            })?;
+            return Ok(StopOutcome::Stopped { pid });
         }
     }
-    Err(match style {
-        StopStyle::CloudLocal => format!("{service} (PID {pid}) did not stop within 5 seconds."),
-        StopStyle::Backend | StopStyle::Manager => format!(
-            "failed to stop '{service}'. The process did not exit within 5 seconds after TERM was sent."
-        ),
+    Err(StopError::Timeout {
+        service,
+        pid,
+        timeout: interval * STOP_POLLS,
+    })
+}
+
+fn send_term(service: &'static str, pid: u32) -> Result<(), StopError> {
+    // SAFETY: kill has no memory-safety preconditions. Callers pass a positive PID read from a PID
+    // file, never 0 or a negative value, so the signal cannot address a process group.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+        return Ok(());
+    }
+    Err(StopError::Signal {
+        service,
+        pid,
+        cause: io::Error::last_os_error(),
     })
 }
 
@@ -730,6 +781,7 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error;
     use std::error::Error as _;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1167,5 +1219,188 @@ mod tests {
         assert!(matches!(&result, Err(StartError::OpenLog { path, .. }) if *path == log));
         assert!(!pid_file(directory.path()).exists());
         assert!(lock_is_free(directory.path()));
+    }
+
+    /// The exit-check interval of the stop tests: short, but long enough for a TERM-ed child to
+    /// be reaped before the stop gives up.
+    const TEST_POLL: Duration = Duration::from_millis(100);
+
+    fn stop(root: &Path) -> Result<StopOutcome, StopError> {
+        stop_process_polling(root, SERVICE, TEST_POLL)
+    }
+
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// A child that is reaped as soon as it exits, as a detached service would be by `init`.
+    ///
+    /// Without a reaper the exited child would stay a zombie, which signal 0 still reaches.
+    fn reaped_child(script: &str) -> (u32, thread::JoinHandle<()>) {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn stop fixture");
+        let pid = child.id();
+        // The script prints a line once it is ready to receive TERM.
+        let mut ready = String::new();
+        io::BufRead::read_line(
+            &mut io::BufReader::new(child.stdout.take().expect("piped stdout")),
+            &mut ready,
+        )
+        .expect("read readiness line");
+        assert_eq!(ready, "ready\n");
+        let reaper = thread::spawn(move || {
+            child.wait().expect("reap stop fixture");
+        });
+        (pid, reaper)
+    }
+
+    #[test]
+    fn a_service_without_a_pid_file_is_not_running() {
+        let directory = tempfile::tempdir().expect("create PID fixture");
+
+        assert_eq!(stop(directory.path()).ok(), Some(StopOutcome::NotRunning));
+        assert!(!directory.path().join("pids").exists());
+    }
+
+    #[test]
+    fn a_stale_or_zero_pid_file_is_removed_without_a_signal() {
+        for contents in ["stale\n", "0\n", ""] {
+            let directory = tempfile::tempdir().expect("create PID fixture");
+            write_pid(directory.path(), contents);
+
+            assert_eq!(stop(directory.path()).ok(), Some(StopOutcome::NotRunning));
+            assert!(!pid_file(directory.path()).exists(), "{contents:?}");
+        }
+    }
+
+    #[test]
+    fn a_stale_pid_file_that_cannot_be_removed_fails_the_stop() {
+        if running_as_root() {
+            // Permission bits do not restrict root, so this case cannot be modeled here.
+            return;
+        }
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        write_pid(directory.path(), "stale\n");
+        let pids = directory.path().join("pids");
+        fs::set_permissions(&pids, fs::Permissions::from_mode(0o555))
+            .expect("make PID directory read-only");
+
+        let result = stop(directory.path());
+
+        fs::set_permissions(&pids, fs::Permissions::from_mode(0o755))
+            .expect("restore PID directory");
+        let Err(error) = result else {
+            panic!("an unremovable stale PID file must fail the stop");
+        };
+        assert!(
+            matches!(&error, StopError::RemoveStalePidFile { path, .. } if *path == pid_file(directory.path()))
+        );
+        assert_eq!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn a_running_service_is_stopped_and_its_pid_file_removed() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let (pid, reaper) = reaped_child("echo ready; exec sleep 30");
+        write_pid(directory.path(), &format!("{pid}\n"));
+
+        let outcome = stop(directory.path());
+
+        reaper.join().expect("the TERM-ed child exits");
+        assert_eq!(outcome.ok(), Some(StopOutcome::Stopped { pid }));
+        assert!(!pid_file(directory.path()).exists());
+    }
+
+    #[test]
+    fn a_service_that_ignores_term_times_out_and_keeps_its_pid_file() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        // An ignored signal stays ignored across exec.
+        let (pid, reaper) = reaped_child("trap '' TERM; echo ready; exec sleep 30");
+        write_pid(directory.path(), &format!("{pid}\n"));
+
+        let result = stop(directory.path());
+
+        // SAFETY: `pid` is the live child spawned above, which the reaper has not yet waited for.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        reaper.join().expect("the killed child exits");
+        let Err(error) = result else {
+            panic!("a service that ignores TERM must time out");
+        };
+        assert!(matches!(
+            error,
+            StopError::Timeout { service: SERVICE, pid: timed_out, timeout }
+                if timed_out == pid && timeout == TEST_POLL * STOP_POLLS
+        ));
+        assert!(error.source().is_none());
+        assert!(pid_file(directory.path()).exists());
+    }
+
+    #[test]
+    fn a_pid_file_that_cannot_be_removed_after_the_exit_fails_the_stop() {
+        if running_as_root() {
+            // Permission bits do not restrict root, so this case cannot be modeled here.
+            return;
+        }
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let (pid, reaper) = reaped_child("echo ready; exec sleep 30");
+        write_pid(directory.path(), &format!("{pid}\n"));
+        let pids = directory.path().join("pids");
+        fs::set_permissions(&pids, fs::Permissions::from_mode(0o555))
+            .expect("make PID directory read-only");
+
+        let result = stop(directory.path());
+
+        fs::set_permissions(&pids, fs::Permissions::from_mode(0o755))
+            .expect("restore PID directory");
+        reaper.join().expect("the TERM-ed child exits");
+        let Err(error) = result else {
+            panic!("an unremovable PID file must fail the stop");
+        };
+        assert!(
+            matches!(&error, StopError::RemovePidFile { path, .. } if *path == pid_file(directory.path()))
+        );
+        assert_eq!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn a_signal_that_cannot_be_sent_keeps_the_os_error() {
+        // No system assigns PIDs this large, so the signal reaches no process.
+        let pid = libc::pid_t::MAX as u32;
+
+        let Err(error) = send_term(SERVICE, pid) else {
+            panic!("a signal to a nonexistent PID must fail");
+        };
+
+        assert!(matches!(
+            error,
+            StopError::Signal { service: SERVICE, pid: signaled, .. } if signaled == pid
+        ));
+        assert_eq!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ESRCH)
+        );
     }
 }

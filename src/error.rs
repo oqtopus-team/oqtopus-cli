@@ -11,13 +11,16 @@
 
 use std::io;
 
+use crate::backend::BackendStopError;
+use crate::cloud_local::CloudLocalStopError;
 use crate::environment::EnvironmentError;
 use crate::init::InitError;
+use crate::manager::ManagerStopError;
 use crate::metadata::ReadMetadataError;
 use crate::operations::OperationError;
 use crate::process::ChildError;
 use crate::progress::ProgressError;
-use crate::service::StartError;
+use crate::service::{StartError, StopError};
 use crate::text::Report;
 use crate::versions::VersionsError;
 
@@ -59,6 +62,20 @@ pub(crate) enum Error {
     /// some start failures itself, so each caller chooses to reword or to pass through.
     #[error(transparent)]
     Start(StartError),
+    /// A managed service could not be stopped. Deliberately without `#[from]`, like
+    /// [`Error::Start`]: each caller either wraps the error in its domain's wording or passes it
+    /// through.
+    #[error(transparent)]
+    Stop(StopError),
+    /// Stopping a backend service failed in a way backend words itself.
+    #[error(transparent)]
+    BackendStop(#[from] BackendStopError),
+    /// Stopping a cloud-local service failed in a way cloud-local words itself.
+    #[error(transparent)]
+    CloudLocalStop(#[from] CloudLocalStopError),
+    /// Stopping the manager failed in a way the manager words itself.
+    #[error(transparent)]
+    ManagerStop(#[from] ManagerStopError),
 }
 
 impl Error {
@@ -116,7 +133,11 @@ impl Error {
             | Error::Progress(_)
             | Error::Versions(_)
             | Error::Operation(_)
-            | Error::Start(_) => Vec::new(),
+            | Error::Start(_)
+            | Error::Stop(_)
+            | Error::BackendStop(_)
+            | Error::CloudLocalStop(_)
+            | Error::ManagerStop(_) => Vec::new(),
         }
     }
 }
