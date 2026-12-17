@@ -147,13 +147,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Route::Version => text::write_version(&mut io::stdout().lock(), &version_info())
             .map(|()| EXIT_SUCCESS)
             .map_err(write_failed("version")),
-        Route::Init => init(top_level_args)
-            .map_err(Error::from)
-            .and_then(|result| {
-                text::write_init(&mut io::stdout().lock(), &result)
-                    .map(|()| result.exit_code())
-                    .map_err(write_failed("init result"))
-            }),
+        Route::Init => init(top_level_args).and_then(|result| {
+            text::write_init(&mut io::stdout().lock(), &result)
+                .map(|()| result.exit_code())
+                .map_err(write_failed("init result"))
+        }),
         Route::Completion => completion(top_level_args)
             .map_err(Error::from)
             .and_then(|result| {
