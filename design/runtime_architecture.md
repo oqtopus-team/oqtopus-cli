@@ -87,12 +87,16 @@ flowchart TB
         progress["progress<br/>incremental notifications and flushing"]
     end
     text["text<br/>final result and error rendering"]
+    error["error<br/>command-level error aggregate"]
 
     main --> cli
     cli --> domains
     cli --> init
     cli --> version
     cli --> text
+    cli --> error
+    domains --> error
+    text --> error
     domains --> args
     domains --> environment
     domains --> metadata
@@ -142,7 +146,9 @@ Shared modules have concrete responsibilities:
   updates, removal, and runtime build mechanics;
 - `environment` and `metadata`: environment validation and metadata editing;
 - `remote` and `archive`: network/ref discovery and archive extraction;
-- `text` and `progress`: result rendering and incremental notifications.
+- `text` and `progress`: result rendering and incremental notifications;
+- `error`: the command-level `Error` that aggregates module errors for `cli`,
+  and their hint lines (see [Error handling](error.md)).
 
 Shared command outcome types and small argument helpers may live in a common
 module, but that module must not own domain orchestration. Final result data

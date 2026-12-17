@@ -7,6 +7,7 @@ mod cli;
 mod cloud_local;
 mod completion;
 mod environment;
+mod error;
 mod init;
 mod lifecycle;
 mod manager;
@@ -41,7 +42,7 @@ fn main() {
         Err(_) => {
             let _ = text::write_error(
                 &mut std::io::stderr().lock(),
-                "command-line arguments must be valid UTF-8.",
+                &error::Error::from("command-line arguments must be valid UTF-8.".to_owned()),
             );
             process::exit(1);
         }

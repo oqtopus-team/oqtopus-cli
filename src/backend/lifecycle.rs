@@ -4,6 +4,7 @@ use std::io::Write;
 
 use crate::args::{is_help, single_target};
 use crate::environment::{Environment, validate_environment};
+use crate::error::Error;
 use crate::lifecycle::{LifecycleKind, LifecycleOutcome, result_code, success, usage};
 use crate::metadata::metadata_get;
 use crate::service::{
@@ -195,7 +196,7 @@ fn stop_all<W: Write, E: Write>(environment: &Environment, out: &mut W, err: &mu
     let mut failed = false;
     for service in BackendService::START_ORDER.into_iter().rev() {
         if let Err(error) = stop_backend_service(environment, service, out) {
-            let _ = write_error(err, &error);
+            let _ = write_error(err, &Error::from(error));
             failed = true;
         }
     }
