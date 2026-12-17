@@ -179,7 +179,7 @@ fn download_template(
         )
     })?;
     validate_directory_symlinks(&source)
-        .map_err(|()| format!("unsafe symbolic link in {} template.", template.name()))?;
+        .map_err(|_| format!("unsafe symbolic link in {} template.", template.name()))?;
     copy_directory_contents(&source, target)
         .map_err(|error| format!("failed to copy {} template: {error}", template.name()))
 }
