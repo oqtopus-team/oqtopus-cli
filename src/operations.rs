@@ -1,9 +1,7 @@
 //! Component installation, removal, update, and backend runtime builds.
 
-use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -11,7 +9,8 @@ use crate::archive::extract_github_archive;
 use crate::environment::Environment;
 use crate::error;
 use crate::metadata::{set_metadata_value, unset_metadata_value};
-use crate::progress::Reporter;
+use crate::process::{self, ChildError, ensure_command};
+use crate::progress::{ProgressError, Reporter};
 use crate::remote::{fetch_remote_tags, fetch_url, remote_refs_url, resolve_branch_commit};
 use crate::versions::latest_stable;
 
@@ -88,7 +87,7 @@ pub(crate) fn install_release<W: Write>(
     skip_sse_build: bool,
     reporter: &mut Reporter<'_, W>,
 ) -> Result<(), String> {
-    ensure_command("uv")?;
+    ensure_command("uv").map_err(error::legacy)?;
     let version = match requested_version.filter(|version| !version.is_empty()) {
         Some(version) => version.to_owned(),
         None => resolve_latest(component.repository)?,
@@ -146,7 +145,7 @@ fn install_branch<W: Write>(
     skip_sse_build: bool,
     reporter: &mut Reporter<'_, W>,
 ) -> Result<(), String> {
-    ensure_command("uv")?;
+    ensure_command("uv").map_err(error::legacy)?;
     let target = environment.root.join(component.name);
     if path_exists(&target) {
         reporter
@@ -331,15 +330,33 @@ fn sync_component<W: Write>(
     Ok(())
 }
 
-fn run_uv<W: Write>(target: &Path, reporter: &mut Reporter<'_, W>) -> Result<(), ()> {
-    // uv inherits the stream: nothing written before it may appear after its output.
-    reporter.flush().map_err(|_| ())?;
-    let status = Command::new("uv")
-        .args(["sync", "--frozen", "--no-dev", "--project"])
-        .arg(target)
-        .status()
-        .map_err(|_| ())?;
-    status.success().then_some(()).ok_or(())
+/// Why `uv sync` did not synchronize a project.
+#[derive(Debug, thiserror::Error)]
+enum SyncError {
+    #[error("failed to flush progress before running uv")]
+    Progress {
+        #[source]
+        cause: ProgressError,
+    },
+    #[error("failed to run uv sync")]
+    Uv {
+        #[source]
+        cause: ChildError,
+    },
+}
+
+/// Flushes progress, then runs `uv sync` for one project with the inherited standard streams.
+fn run_uv<W: Write>(target: &Path, reporter: &mut Reporter<'_, W>) -> Result<(), SyncError> {
+    reporter
+        .flush()
+        .map_err(|cause| SyncError::Progress { cause })?;
+    process::run(
+        "uv sync",
+        Command::new("uv")
+            .args(["sync", "--frozen", "--no-dev", "--project"])
+            .arg(target),
+    )
+    .map_err(|cause| SyncError::Uv { cause })
 }
 
 pub(crate) fn build_sse_runtime<W: Write>(
@@ -347,7 +364,7 @@ pub(crate) fn build_sse_runtime<W: Write>(
     engine: &Path,
     reporter: &mut Reporter<'_, W>,
 ) -> Result<(), String> {
-    ensure_command("docker")?;
+    ensure_command("docker").map_err(error::legacy)?;
     let runtime = engine.join("sse_runtime");
     let dockerfile = runtime.join("Dockerfile");
     if !dockerfile.is_file() {
@@ -368,22 +385,18 @@ pub(crate) fn build_sse_runtime<W: Write>(
         .map_err(error::legacy)?;
     // docker inherits the stream: nothing written before it may appear after its output.
     reporter.flush().map_err(error::legacy)?;
-    let status = Command::new("docker")
-        .arg("build")
-        .arg(&runtime)
-        .args([
+    process::run(
+        "docker build",
+        Command::new("docker").arg("build").arg(&runtime).args([
             "-t",
             &image,
             "--build-arg",
             &format!("UID={uid}"),
             "--build-arg",
             &format!("GID={gid}"),
-        ])
-        .status()
-        .map_err(|_| "failed to build sse_runtime Docker image.".to_owned())?;
-    if !status.success() {
-        return Err("failed to build sse_runtime Docker image.".into());
-    }
+        ]),
+    )
+    .map_err(|_: ChildError| "failed to build sse_runtime Docker image.".to_owned())?;
     reporter
         .line(format!("Built sse_runtime Docker image: {image}"))
         .map_err(error::legacy)
@@ -444,20 +457,6 @@ pub(crate) fn find_component(
 fn set_binding(environment: &Environment, key: &str, value: &str) -> Result<(), String> {
     set_metadata_value(&environment.root.join(".metadata"), key, value)
         .map_err(|error| format!("failed to update .metadata: {error}"))
-}
-
-fn ensure_command(name: &str) -> Result<(), String> {
-    let found = env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|directory| {
-            let candidate = directory.join(name);
-            candidate.metadata().is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
-    });
-    found
-        .then_some(())
-        .ok_or_else(|| format!("'{name}' is required but was not found on PATH."))
 }
 
 fn path_exists(path: &Path) -> bool {

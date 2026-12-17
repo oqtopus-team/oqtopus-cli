@@ -1,12 +1,10 @@
 //! Process state and lifecycle helpers shared by managed services.
 
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::error;
+use crate::process::ensure_command;
 use crate::progress::Reporter;
 
 /// Observed process state for one managed service.
@@ -229,7 +228,7 @@ where
             .map_err(|error| format!("failed to remove stale PID file: {error}"))?;
     }
 
-    ensure_command("uv")?;
+    ensure_command("uv").map_err(error::legacy)?;
     let command = make_command()?;
     let mut child_command = Command::new(command.program);
     child_command.args(&command.args).current_dir(root);
@@ -430,19 +429,6 @@ pub(crate) fn stop_process<W: Write>(
     })
 }
 
-pub(crate) fn ensure_command(name: &str) -> Result<(), String> {
-    let found = env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|directory| {
-            directory.join(name).metadata().is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
-    });
-    found
-        .then_some(())
-        .ok_or_else(|| format!("'{name}' is required but was not found on PATH."))
-}
-
 pub(crate) fn load_env_exports(path: &Path) -> HashMap<String, String> {
     let Ok(contents) = fs::read_to_string(path) else {
         return HashMap::new();
@@ -528,6 +514,7 @@ mod tests {
 
     #[test]
     fn missing_owner_pid_does_not_allow_stealing_a_live_start_lock() {
+        let _serial = crate::process::serial_test();
         let directory = tempfile::tempdir().expect("create lock fixture");
         let first = StartLock::acquire(directory.path(), "manager").expect("acquire start lock");
         // Model the interval before owner PID publication, or an interrupted diagnostic write.
@@ -543,6 +530,7 @@ mod tests {
 
     #[test]
     fn a_guard_file_without_write_permission_still_locks() {
+        let _serial = crate::process::serial_test();
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
             // Permission bits do not restrict root, so this case cannot be modeled here.
