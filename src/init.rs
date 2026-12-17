@@ -477,8 +477,7 @@ mod tests {
     use std::error::Error as _;
 
     use super::*;
-    use crate::error::legacy;
-    use crate::text::write_error;
+    use crate::text::{Report, write_error};
 
     fn written(error: &Error) -> String {
         let mut out = Vec::new();
@@ -519,7 +518,7 @@ mod tests {
              env_name must match: ^[a-z0-9][a-z0-9_.-]*$\n\
              Use lowercase letters, digits, '.', '_' or '-', and start with a letter or digit.\n"
         );
-        assert_eq!(written(&Error::from(legacy(error))), direct);
+        assert_eq!(format!("Error: {}\n", Report(&error)), direct);
     }
 
     #[test]

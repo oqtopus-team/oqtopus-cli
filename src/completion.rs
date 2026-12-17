@@ -21,7 +21,15 @@ impl CompletionOutcome {
     }
 }
 
-pub(crate) fn completion(args: &[String]) -> Result<CompletionOutcome, String> {
+/// Why no completion script could be generated.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CompletionError {
+    /// `shell` has no completion script.
+    #[error("unsupported shell: {shell}")]
+    UnsupportedShell { shell: String },
+}
+
+pub(crate) fn completion(args: &[String]) -> Result<CompletionOutcome, CompletionError> {
     if is_help(args) {
         return Ok(CompletionOutcome {
             output: CompletionOutput::Usage,
@@ -39,7 +47,11 @@ pub(crate) fn completion(args: &[String]) -> Result<CompletionOutcome, String> {
         "bash" => BASH_COMPLETION,
         "zsh" => ZSH_COMPLETION,
         "fish" => FISH_COMPLETION,
-        shell => return Err(format!("unsupported shell: {shell}")),
+        shell => {
+            return Err(CompletionError::UnsupportedShell {
+                shell: shell.to_owned(),
+            });
+        }
     };
     Ok(CompletionOutcome {
         output: CompletionOutput::Script(script),
@@ -216,3 +228,21 @@ complete -c oqtopus -f -n "__fish_seen_subcommand_from cloud-local; and __fish_s
 complete -c oqtopus -f -n "__fish_seen_subcommand_from manager" -a "install versions uninstall update start stop restart status info help --help"
 complete -c oqtopus -f -n "__fish_seen_subcommand_from manager; and __fish_seen_subcommand_from start" -a "--foreground help --help"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unsupported_shell_keeps_its_name() {
+        let error = completion(&["tcsh".to_owned()])
+            .err()
+            .expect("tcsh has no script");
+
+        assert!(matches!(
+            &error,
+            CompletionError::UnsupportedShell { shell } if shell == "tcsh"
+        ));
+        assert_eq!(error.to_string(), "unsupported shell: tcsh");
+    }
+}

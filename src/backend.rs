@@ -15,7 +15,7 @@ use std::{fs, io};
 
 use crate::environment::validate_environment;
 use crate::error::Error;
-use crate::service::{ServiceStatus, StartError, StopError, running_pid};
+use crate::service::{ProjectEnvironmentError, ServiceStatus, StartError, StopError, running_pid};
 use services::BackendService;
 
 /// A backend command failed in a way the backend domain words itself.
@@ -87,13 +87,12 @@ pub(crate) enum BackendError {
         project: PathBuf,
     },
     /// The project directory a service runs from has no Python environment.
-    ///
-    /// `detail` is the shared check's own message, which still reports a `String`.
-    #[error("cannot start '{service}'. {detail}")]
+    #[error("cannot start '{service}'. {cause}")]
     MissingProjectEnvironment {
         service: &'static str,
         project: PathBuf,
-        detail: String,
+        #[source]
+        cause: ProjectEnvironmentError,
     },
     /// A background service exited within its first 200 ms.
     #[error("failed to start '{service}'. The process exited immediately.")]
