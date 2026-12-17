@@ -4,7 +4,7 @@ use std::io::Write;
 
 use crate::args::is_help;
 use crate::environment::{Environment, validate_environment};
-use crate::error;
+use crate::error::Error;
 use crate::metadata::metadata_get;
 use crate::operations::{
     ComponentKind, OperationKind, OperationOutcome, build_sse_runtime, component_complete,
@@ -12,12 +12,13 @@ use crate::operations::{
 };
 use crate::progress::Reporter;
 
+use super::BackendError;
 use super::components::COMPONENTS;
 
 pub(crate) fn backend_install<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     if is_help(args) {
         return Ok(usage(OperationKind::BackendInstall, 0));
     }
@@ -31,7 +32,10 @@ pub(crate) fn backend_install<W: Write>(
         if arg == "--skip-sse-build" {
             skip_sse_build = true;
         } else if arg.starts_with('-') {
-            return Err(format!("unknown install option: {arg}"));
+            return Err(BackendError::UnknownInstallOption {
+                option: arg.clone(),
+            }
+            .into());
         } else if !version.is_empty() {
             return Ok(usage(OperationKind::BackendInstall, 1));
         } else {
@@ -41,7 +45,10 @@ pub(crate) fn backend_install<W: Write>(
 
     if component_name == "all" {
         if !version.is_empty() {
-            return Err("oqtopus backend install all does not accept a version argument.".into());
+            return Err(BackendError::InstallAllWithVersion {
+                version: version.to_owned(),
+            }
+            .into());
         }
         install_all(&environment, skip_sse_build, &mut Reporter::new(out))
     } else {
@@ -59,10 +66,9 @@ fn install_all<W: Write>(
     environment: &Environment,
     skip_sse_build: bool,
     reporter: &mut Reporter<'_, W>,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     for component in COMPONENTS {
-        install_release(environment, component, None, skip_sse_build, reporter)
-            .map_err(error::legacy)?;
+        install_release(environment, component, None, skip_sse_build, reporter)?;
     }
     Ok(success())
 }
@@ -73,20 +79,22 @@ fn install_component<W: Write>(
     version: Option<&str>,
     skip_sse_build: bool,
     reporter: &mut Reporter<'_, W>,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     if skip_sse_build && component_name != "engine" {
-        return Err("--skip-sse-build is only supported for 'engine' and 'all'.".into());
+        return Err(BackendError::SkipSseBuildUnsupported {
+            component: component_name.to_owned(),
+        }
+        .into());
     }
-    let component = find_component(&COMPONENTS, component_name).map_err(error::legacy)?;
-    install_version(environment, component, version, skip_sse_build, reporter)
-        .map_err(error::legacy)?;
+    let component = find_component(&COMPONENTS, component_name)?;
+    install_version(environment, component, version, skip_sse_build, reporter)?;
     Ok(success())
 }
 
 pub(crate) fn backend_uninstall<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     if is_help(args) {
         return Ok(usage(OperationKind::BackendUninstall, 0));
     }
@@ -94,16 +102,16 @@ pub(crate) fn backend_uninstall<W: Write>(
     if args.len() != 2 || args[0].is_empty() || args[1].is_empty() {
         return Ok(usage(OperationKind::BackendUninstall, 1));
     }
-    let component = find_component(&COMPONENTS, &args[0]).map_err(error::legacy)?;
+    let component = find_component(&COMPONENTS, &args[0])?;
     let mut reporter = Reporter::new(out);
-    uninstall(&environment, component, &args[1], &mut reporter).map_err(error::legacy)?;
+    uninstall(&environment, component, &args[1], &mut reporter)?;
     Ok(success())
 }
 
 pub(crate) fn backend_update<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     if is_help(args) {
         return Ok(usage(OperationKind::BackendUpdate, 0));
     }
@@ -111,22 +119,21 @@ pub(crate) fn backend_update<W: Write>(
     if args.len() != 1 || args[0].is_empty() {
         return Ok(usage(OperationKind::BackendUpdate, 1));
     }
-    let component = find_component(&COMPONENTS, &args[0]).map_err(error::legacy)?;
+    let component = find_component(&COMPONENTS, &args[0])?;
     install_release(
         &environment,
         component,
         None,
         false,
         &mut Reporter::new(out),
-    )
-    .map_err(error::legacy)?;
+    )?;
     Ok(success())
 }
 
 pub(crate) fn backend_build<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     if is_help(args) {
         return Ok(usage(OperationKind::BackendBuild, 0));
     }
@@ -135,24 +142,27 @@ pub(crate) fn backend_build<W: Write>(
         return Ok(usage(OperationKind::BackendBuild, 1));
     }
     let metadata = environment.metadata.as_str();
-    let version = metadata_get(metadata, "engine_version")
-        .ok_or("engine is not installed in this backend environment.")?;
+    let version =
+        metadata_get(metadata, "engine_version").ok_or(BackendError::EngineNotInstalled)?;
     let target = if version.starts_with("branch:") {
         environment.root.join("engine")
     } else {
         environment.install_root.join(format!("engine-{version}"))
     };
     if !target.is_dir() {
-        return Err(format!(
-            "installed engine release not found: {}",
-            target.display()
-        ));
+        return Err(BackendError::EngineReleaseNotFound {
+            version: version.to_owned(),
+            path: target,
+        }
+        .into());
     }
     if !component_complete(ComponentKind::Engine, &target) {
-        return Err(format!(
-            "engine {version} is not completely installed in this backend environment."
-        ));
+        return Err(BackendError::EngineIncomplete {
+            version: version.to_owned(),
+            path: target,
+        }
+        .into());
     }
-    build_sse_runtime(&environment, &target, &mut Reporter::new(out)).map_err(error::legacy)?;
+    build_sse_runtime(&environment, &target, &mut Reporter::new(out))?;
     Ok(success())
 }

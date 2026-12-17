@@ -1,5 +1,7 @@
 //! Backend service identities and ordering policies.
 
+use super::BackendError;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BackendService {
     Core,
@@ -48,12 +50,14 @@ impl BackendService {
 }
 
 impl std::str::FromStr for BackendService {
-    type Err = String;
+    type Err = BackendError;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         Self::STATUS_ORDER
             .into_iter()
             .find(|service| service.name() == name)
-            .ok_or_else(|| format!("unknown service: {name}"))
+            .ok_or_else(|| BackendError::UnknownService {
+                name: name.to_owned(),
+            })
     }
 }
