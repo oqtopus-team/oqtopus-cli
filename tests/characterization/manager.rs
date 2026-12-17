@@ -1,6 +1,8 @@
 use std::fs;
 
-use crate::harness::{EnvironmentTemplate, REMOTE_REFS_FIXTURE, TestContext};
+use crate::harness::{
+    EnvironmentTemplate, REMOTE_REFS_FIXTURE, TestContext, assert_written, stderr,
+};
 
 #[test]
 fn manager_versions_lists_remote_versions_without_an_environment() {
@@ -148,4 +150,41 @@ fn manager_status_reports_a_stopped_service_without_a_pid_file() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     assert_eq!(output.stdout, b"manager: Stopped\n");
+}
+
+#[test]
+fn manager_install_rejects_options() {
+    let context = TestContext::new();
+    context.create_environment(EnvironmentTemplate::Manager, &[]);
+
+    assert_written(
+        "manager install --offline",
+        || context.rust_command(["manager", "install", "--offline"]),
+        1,
+        &[stderr("Error: unknown install option: --offline\n")],
+    );
+}
+
+#[test]
+fn manager_start_reports_an_uninstalled_release() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::Manager,
+        &[("manager_version", "v1.2.3")],
+    );
+    context.write_executable("uv", b"#!/bin/sh\nexit 0\n");
+    let release = context
+        .root()
+        .join("xdg-data/oqtopus/manager/releases/manager-v1.2.3");
+
+    assert_written(
+        "manager start",
+        || context.rust_command(["manager", "start"]),
+        1,
+        &[stderr(format!(
+            "Error: cannot start manager. Installed release directory not found: {}\n",
+            release.display()
+        ))],
+    );
+    assert!(!context.work_dir().join("pids/manager.pid").exists());
 }
