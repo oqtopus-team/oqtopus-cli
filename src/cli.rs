@@ -8,7 +8,7 @@ use crate::backend::{
     backend_update, backend_versions,
 };
 use crate::cloud_local::{
-    cloud_local_info, cloud_local_install, cloud_local_restart, cloud_local_start,
+    CloudLocalError, cloud_local_info, cloud_local_install, cloud_local_restart, cloud_local_start,
     cloud_local_status, cloud_local_stop, cloud_local_uninstall, cloud_local_update,
     cloud_local_versions,
 };
@@ -211,24 +211,20 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Route::CloudLocalHelp => text::write_cloud_local_help(&mut io::stdout().lock())
             .map(|()| EXIT_SUCCESS)
             .map_err(write_failed("cloud-local help")),
-        Route::CloudLocalUnknown => Err(Error::from(format!(
-            "unknown cloud-local command: {}",
-            args[1]
-        ))),
-        Route::CloudLocalInfo => cloud_local_info(command_args)
-            .map_err(Error::from)
-            .and_then(|info| {
-                text::write_cloud_local_info(&mut io::stdout().lock(), &info)
-                    .map(|()| EXIT_SUCCESS)
-                    .map_err(write_failed("cloud-local info"))
-            }),
-        Route::CloudLocalStatus => cloud_local_status(command_args)
-            .map_err(Error::from)
-            .and_then(|status| {
-                text::write_cloud_local_status(&mut io::stdout().lock(), &status)
-                    .map(|()| EXIT_SUCCESS)
-                    .map_err(write_failed("cloud-local status"))
-            }),
+        Route::CloudLocalUnknown => Err(CloudLocalError::UnknownCommand {
+            command: args[1].clone(),
+        }
+        .into()),
+        Route::CloudLocalInfo => cloud_local_info(command_args).and_then(|info| {
+            text::write_cloud_local_info(&mut io::stdout().lock(), &info)
+                .map(|()| EXIT_SUCCESS)
+                .map_err(write_failed("cloud-local info"))
+        }),
+        Route::CloudLocalStatus => cloud_local_status(command_args).and_then(|status| {
+            text::write_cloud_local_status(&mut io::stdout().lock(), &status)
+                .map(|()| EXIT_SUCCESS)
+                .map_err(write_failed("cloud-local status"))
+        }),
         Route::CloudLocalVersions => cloud_local_versions(command_args).and_then(|result| {
             text::write_versions(&mut io::stdout().lock(), &result)
                 .map(|()| result.exit_code())

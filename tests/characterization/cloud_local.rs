@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use crate::harness::{EnvironmentTemplate, REMOTE_REFS_FIXTURE, TestContext};
+use crate::harness::{
+    EnvironmentTemplate, REMOTE_REFS_FIXTURE, TestContext, assert_written, stderr, stdout,
+};
 
 const SERVICES: [&str; 6] = ["db", "worker", "user_signup", "admin", "provider", "user"];
 
@@ -500,4 +502,159 @@ fn cloud_local_db_start_and_stop_report_a_failed_infra_command() {
             format!("infra: diagnostic on stderr\nError: failed to {action} db.\n")
         );
     }
+}
+
+/// Runs `args` and requires a failure with nothing on stdout and exactly `stderr` on stderr.
+fn assert_fails_with(context: &TestContext, args: &[&str], stderr: &str) {
+    let output = context.run_snapshot_subject(args);
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+    assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).expect("UTF-8 stderr"),
+        stderr,
+        "{args:?}"
+    );
+}
+
+#[test]
+fn cloud_local_start_all_rejects_foreground() {
+    let context = TestContext::new();
+    context.create_environment(EnvironmentTemplate::CloudLocal, &[]);
+
+    assert_fails_with(
+        &context,
+        &["cloud-local", "start", "all", "--foreground"],
+        "Error: --foreground is not supported for 'all'.\n",
+    );
+}
+
+#[test]
+fn cloud_local_install_all_rejects_a_version() {
+    let context = TestContext::new();
+    context.create_environment(EnvironmentTemplate::CloudLocal, &[]);
+
+    assert_fails_with(
+        &context,
+        &["cloud-local", "install", "all", "v1.8.0"],
+        "Error: oqtopus cloud-local install all does not accept a version argument.\n",
+    );
+}
+
+#[test]
+fn cloud_local_db_lifecycle_requires_docker() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::CloudLocal,
+        &[("cloud_local_cloud_version", "v1.8.0")],
+    );
+    install_infra_cloud(&context, &release_dir(&context), "", 0);
+
+    for action in ["start", "stop", "restart"] {
+        let output = context
+            .rust_command(["cloud-local", action, "db"])
+            .env("PATH", context.root().join("bin"))
+            .output()
+            .expect("run without docker");
+        assert_eq!(output.status.code(), Some(1), "{action}: {output:?}");
+        assert!(output.stdout.is_empty(), "{action}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).expect("UTF-8 stderr"),
+            "Error: 'docker' is required but was not found on PATH.\n",
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn cloud_local_db_lifecycle_requires_a_cloud_binding() {
+    let context = TestContext::new();
+    context.create_environment(EnvironmentTemplate::CloudLocal, &[]);
+    context.install_fake_docker();
+    context.install_fake_uv();
+
+    for (action, verb) in [("start", "start"), ("stop", "stop"), ("restart", "stop")] {
+        assert_fails_with(
+            &context,
+            &["cloud-local", action, "db"],
+            &format!("Error: cannot {verb} 'db': cloud component is not installed.\n"),
+        );
+    }
+}
+
+#[test]
+fn cloud_local_db_lifecycle_requires_the_cloud_backend_directory() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::CloudLocal,
+        &[("cloud_local_cloud_version", "v1.8.0")],
+    );
+    let release = release_dir(&context);
+    install_infra_cloud(&context, &release, "", 0);
+    fs::remove_dir(release.join("backend")).expect("remove cloud backend fixture");
+    context.install_fake_docker();
+
+    for (action, verb) in [("start", "start"), ("stop", "stop"), ("restart", "stop")] {
+        assert_fails_with(
+            &context,
+            &["cloud-local", action, "db"],
+            &format!(
+                "Error: cannot {verb} 'db': backend directory not found: {}\n",
+                release.join("backend").display()
+            ),
+        );
+    }
+}
+
+#[test]
+fn cloud_local_start_requires_the_cloud_directory() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::CloudLocal,
+        &[("cloud_local_cloud_version", "v1.8.0")],
+    );
+    context.install_fake_uv();
+
+    let expected = format!(
+        "Error: cannot start 'worker': cloud directory not found: {}\n",
+        release_dir(&context).display()
+    );
+
+    assert_fails_with(&context, &["cloud-local", "start", "worker"], &expected);
+    // `restart` stops the service first, which succeeds because it is not running.
+    assert_written(
+        "restart worker",
+        || context.rust_command(["cloud-local", "restart", "worker"]),
+        1,
+        &[stdout("worker is not running.\n"), stderr(expected.clone())],
+    );
+}
+
+#[test]
+fn cloud_local_start_reports_a_service_that_exits_immediately() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::CloudLocal,
+        &[("cloud_local_cloud_version", "v1.8.0")],
+    );
+    let release = context.create_installed_project("cloud-local/releases/cloud-v1.8.0");
+    fs::write(
+        release.join("pyproject.toml"),
+        "[project.scripts]\noqtopus-cloud-worker = 'fixture:main'\n",
+    )
+    .expect("write cloud entry points");
+    fs::create_dir_all(context.work_dir().join("logs/worker")).expect("create log directory");
+    context.write_executable("uv", "#!/bin/sh\necho 'worker failed'\nexit 7\n");
+
+    assert_fails_with(
+        &context,
+        &["cloud-local", "start", "worker"],
+        "Error: failed to start 'worker'. The process exited immediately.\n",
+    );
+    // The service's own output goes to its log, and no PID file is left behind.
+    assert_eq!(
+        fs::read_to_string(context.work_dir().join("logs/worker/service.log"))
+            .expect("read service log"),
+        "worker failed\n"
+    );
+    assert!(!context.work_dir().join("pids/worker.pid").exists());
 }

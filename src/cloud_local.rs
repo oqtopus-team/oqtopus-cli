@@ -1,13 +1,12 @@
-//! Cloud-local command modules, service inventory, and read-only results.
+//! Cloud-local command modules, service inventory, read-only results, and the failures that are
+//! cloud-local policy.
 
 mod components;
 mod lifecycle;
 mod operations;
 mod versions;
 
-pub(crate) use lifecycle::{
-    CloudLocalStopError, cloud_local_restart, cloud_local_start, cloud_local_stop,
-};
+pub(crate) use lifecycle::{cloud_local_restart, cloud_local_start, cloud_local_stop};
 pub(crate) use operations::{cloud_local_install, cloud_local_uninstall, cloud_local_update};
 pub(crate) use versions::cloud_local_versions;
 
@@ -16,11 +15,105 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::environment::{Environment, NamedEnvironment, validate_named_environment};
-use crate::error;
+use crate::error::Error;
 use crate::metadata::metadata_get;
+use crate::process::ChildError;
 use crate::service::{
-    ServiceStatus, ensure_project_environment, load_env_exports, running_pid, uv_run_command,
+    ServiceStatus, StartError, StopError, ensure_project_environment, load_env_exports,
+    running_pid, uv_run_command,
 };
+
+/// A cloud-local command failed in a way cloud-local words itself.
+///
+/// Failures of shared mechanisms that read the same for every domain reach the command boundary as
+/// their own variants of [`Error`]; this type holds cloud-local's policy and its wording of shared
+/// start and stop failures, which it keeps as the cause.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CloudLocalError {
+    /// The word after `oqtopus cloud-local` names no command.
+    #[error("unknown cloud-local command: {command}")]
+    UnknownCommand { command: String },
+    /// A command that takes no arguments was given some.
+    #[error("oqtopus cloud-local {command} does not accept arguments.")]
+    UnexpectedArguments { command: &'static str },
+    /// `install` was given an option; it accepts none.
+    #[error("unknown install option: {option}")]
+    UnknownInstallOption { option: String },
+    /// `install all` was given a version, which only one component can take.
+    #[error("oqtopus cloud-local install all does not accept a version argument.")]
+    InstallAllWithVersion { version: String },
+    /// `start all --foreground` was requested; only one service can run in the foreground.
+    #[error("--foreground is not supported for 'all'.")]
+    ForegroundAll,
+    /// The environment binds no cloud component, so `service` has nothing to run.
+    #[error("cannot {action} '{service}': cloud component is not installed.")]
+    CloudNotInstalled {
+        service: &'static str,
+        action: &'static str,
+    },
+    /// The bound cloud component's directory does not exist.
+    #[error("cannot start '{service}': cloud directory not found: {}", .path.display())]
+    CloudDirectoryNotFound {
+        service: &'static str,
+        path: PathBuf,
+    },
+    /// The cloud component has no Python environment, so `uv run --no-sync` cannot use it.
+    ///
+    /// `reason` is the text [`ensure_project_environment`] reports, which is not a typed error.
+    #[error("cannot {action} '{service}': {reason}")]
+    ProjectEnvironmentNotFound {
+        service: &'static str,
+        action: &'static str,
+        project: PathBuf,
+        reason: String,
+    },
+    /// The installed cloud component predates the entry point `service` needs.
+    #[error(
+        "cannot {action} '{service}': the installed cloud component does not provide {entry}. Update it with 'oqtopus cloud-local update cloud'."
+    )]
+    MissingEntryPoint {
+        service: &'static str,
+        action: &'static str,
+        entry: &'static str,
+    },
+    /// The cloud component has no `backend` directory to run `oqtopus-cloud-infra` from.
+    #[error("cannot {action} 'db': backend directory not found: {}", .path.display())]
+    InfraDirectoryNotFound { action: &'static str, path: PathBuf },
+    /// `service` has no cloud entry point. Every caller passes an entry of [`SERVICES`] other than
+    /// [`DATABASE`], so this guards the inventory and the entry point table against drifting apart.
+    #[error("unknown service: {service}")]
+    UnknownService { service: &'static str },
+    /// `oqtopus-cloud-infra` could not start or stop the database and storage services.
+    #[error("failed to {action} db.")]
+    Database {
+        action: &'static str,
+        #[source]
+        cause: ChildError,
+    },
+    /// A background service exited before it was considered started.
+    #[error("failed to start '{service}'. The process exited immediately.")]
+    ExitedImmediately {
+        service: &'static str,
+        #[source]
+        cause: StartError,
+    },
+    /// The TERM signal could not be sent to a running service.
+    #[error("failed to send TERM to {service} (PID {pid}).")]
+    StopSignal {
+        service: &'static str,
+        pid: u32,
+        #[source]
+        cause: StopError,
+    },
+    /// A running service did not exit after TERM.
+    #[error("{service} (PID {pid}) did not stop within 5 seconds.")]
+    StopTimeout {
+        service: &'static str,
+        pid: u32,
+        #[source]
+        cause: StopError,
+    },
+}
 
 pub(crate) struct CloudLocalInfo {
     pub(crate) metadata: String,
@@ -57,21 +150,20 @@ const SERVICES: [&str; 6] = ["db", "worker", "user_signup", "admin", "provider",
 /// them separately from the rest of the inventory.
 const DATABASE: &str = "db";
 
-pub(crate) fn cloud_local_info(args: &[String]) -> Result<CloudLocalInfo, String> {
+pub(crate) fn cloud_local_info(args: &[String]) -> Result<CloudLocalInfo, Error> {
     if !args.is_empty() {
-        return Err("oqtopus cloud-local info does not accept arguments.".to_owned());
+        return Err(CloudLocalError::UnexpectedArguments { command: "info" }.into());
     }
 
-    validate_named_environment("cloud-local")
-        .map(|environment| CloudLocalInfo {
-            metadata: environment.environment.metadata,
-        })
-        .map_err(error::legacy)
+    let environment = validate_named_environment("cloud-local")?;
+    Ok(CloudLocalInfo {
+        metadata: environment.environment.metadata,
+    })
 }
 
-pub(crate) fn cloud_local_status(args: &[String]) -> Result<CloudLocalStatus, String> {
+pub(crate) fn cloud_local_status(args: &[String]) -> Result<CloudLocalStatus, Error> {
     if !args.is_empty() {
-        return Err("oqtopus cloud-local status does not accept arguments.".to_owned());
+        return Err(CloudLocalError::UnexpectedArguments { command: "status" }.into());
     }
 
     let environment = validate_named_environment("cloud-local")?;
@@ -109,10 +201,13 @@ fn cloud_directory(environment: &Environment) -> Option<PathBuf> {
 /// command, a missing `uv`, or an exit status other than 0 or 3) is reported as stopped, so
 /// `status` always prints every row the Manager expects.
 fn database_status(environment: &NamedEnvironment) -> DatabaseStatus {
+    // Ignored by contract: `status` succeeds and prints every row, so an infra command that cannot
+    // be built or run reads as a stopped database instead of failing the command.
     let Ok(mut command) = infra_command(environment, "status") else {
         return DatabaseStatus::Stopped;
     };
     let output = command.stdin(Stdio::null()).stderr(Stdio::null()).output();
+    // Ignored by contract, as above.
     let Ok(output) = output else {
         return DatabaseStatus::Stopped;
     };
@@ -131,16 +226,19 @@ fn database_status(environment: &NamedEnvironment) -> DatabaseStatus {
 ///
 /// The compose project is always the environment name, even if config/.env overrides it.
 /// A missing Python environment must be detected before uv can create an empty one.
-fn infra_command(environment: &NamedEnvironment, action: &str) -> Result<Command, String> {
+fn infra_command(
+    environment: &NamedEnvironment,
+    action: &'static str,
+) -> Result<Command, CloudLocalError> {
     let cloud = require_cloud_directory(&environment.environment, DATABASE, action)?;
-    ensure_project_environment(&cloud).map_err(|error| format!("cannot {action} 'db': {error}"))?;
-    require_cloud_entry(&cloud, "oqtopus-cloud-infra", "db", action)?;
+    require_project_environment(&cloud, DATABASE, action)?;
+    require_cloud_entry(&cloud, "oqtopus-cloud-infra", DATABASE, action)?;
     let backend = cloud.join("backend");
     if !backend.is_dir() {
-        return Err(format!(
-            "cannot {action} 'db': backend directory not found: {}",
-            backend.display()
-        ));
+        return Err(CloudLocalError::InfraDirectoryNotFound {
+            action,
+            path: backend,
+        });
     }
     let mut command = uv_run_command(&cloud);
     command
@@ -158,28 +256,47 @@ fn infra_command(environment: &NamedEnvironment, action: &str) -> Result<Command
 /// Like [`cloud_directory`], but reports a missing binding as an error for `action` on `service`.
 fn require_cloud_directory(
     environment: &Environment,
-    service: &str,
-    action: &str,
-) -> Result<PathBuf, String> {
-    cloud_directory(environment)
-        .ok_or_else(|| format!("cannot {action} '{service}': cloud component is not installed."))
+    service: &'static str,
+    action: &'static str,
+) -> Result<PathBuf, CloudLocalError> {
+    cloud_directory(environment).ok_or(CloudLocalError::CloudNotInstalled { service, action })
+}
+
+/// Requires the Python environment of the cloud component at `cloud` before `action` on `service`.
+fn require_project_environment(
+    cloud: &Path,
+    service: &'static str,
+    action: &'static str,
+) -> Result<(), CloudLocalError> {
+    ensure_project_environment(cloud).map_err(|reason| {
+        CloudLocalError::ProjectEnvironmentNotFound {
+            service,
+            action,
+            project: cloud.to_owned(),
+            reason,
+        }
+    })
 }
 
 /// Requires the cloud entry points introduced in v1.8.0.
 fn require_cloud_entry(
     cloud: &Path,
-    entry: &str,
-    service: &str,
-    action: &str,
-) -> Result<(), String> {
-    if fs::read_to_string(cloud.join("pyproject.toml"))
-        .is_ok_and(|pyproject| declares_script(&pyproject, entry))
-    {
+    entry: &'static str,
+    service: &'static str,
+    action: &'static str,
+) -> Result<(), CloudLocalError> {
+    // Ignored by contract: a `pyproject.toml` that cannot be read provides no entry point, so it
+    // is reported as an installation to update, like one that lacks the entry.
+    let provided = fs::read_to_string(cloud.join("pyproject.toml"))
+        .is_ok_and(|pyproject| declares_script(&pyproject, entry));
+    if provided {
         Ok(())
     } else {
-        Err(format!(
-            "cannot {action} '{service}': the installed cloud component does not provide {entry}. Update it with 'oqtopus cloud-local update cloud'."
-        ))
+        Err(CloudLocalError::MissingEntryPoint {
+            service,
+            action,
+            entry,
+        })
     }
 }
 
@@ -249,7 +366,128 @@ fn classify_database(services: Vec<DatabaseService>) -> DatabaseStatus {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
     use super::*;
+
+    /// A cloud-local environment in `root` whose cloud binding is `version`, if any.
+    fn environment(root: &Path, version: Option<&str>) -> NamedEnvironment {
+        let metadata = version
+            .map(|version| format!("cloud_local_cloud_version={version}\n"))
+            .unwrap_or_default();
+        NamedEnvironment {
+            environment: Environment {
+                metadata,
+                root: root.join("env"),
+                install_root: root.join("releases"),
+            },
+            name: "test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn arguments_to_info_and_status_are_rejected_before_the_environment_is_read() {
+        let arguments = ["unexpected".to_owned()];
+
+        assert!(matches!(
+            cloud_local_info(&arguments),
+            Err(Error::CloudLocal(CloudLocalError::UnexpectedArguments {
+                command: "info"
+            }))
+        ));
+        assert!(matches!(
+            cloud_local_status(&arguments),
+            Err(Error::CloudLocal(CloudLocalError::UnexpectedArguments {
+                command: "status"
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_missing_cloud_binding_is_not_installed() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let environment = environment(root.path(), None);
+
+        let error = infra_command(&environment, "start").expect_err("no cloud is bound");
+
+        assert!(matches!(
+            error,
+            CloudLocalError::CloudNotInstalled {
+                service: "db",
+                action: "start"
+            }
+        ));
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn a_cloud_without_a_python_environment_is_reported_with_its_project() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let environment = environment(root.path(), Some("v1.8.0"));
+        let cloud = root.path().join("releases/cloud-v1.8.0");
+        fs::create_dir_all(&cloud).expect("create cloud fixture");
+
+        let error = infra_command(&environment, "stop").expect_err("no .venv exists");
+
+        assert!(matches!(
+            &error,
+            CloudLocalError::ProjectEnvironmentNotFound {
+                service: "db",
+                action: "stop",
+                project,
+                ..
+            } if *project == cloud
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot stop 'db': Python environment not found: {}. Install the component again to recreate it.",
+                cloud.join(".venv").display()
+            )
+        );
+    }
+
+    #[test]
+    fn an_unreadable_pyproject_provides_no_entry_point() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        // A directory where the file belongs cannot be read as text.
+        fs::create_dir(root.path().join("pyproject.toml")).expect("create unreadable pyproject");
+
+        let error = require_cloud_entry(root.path(), "oqtopus-cloud-worker", "worker", "start")
+            .expect_err("nothing could be read");
+
+        assert!(matches!(
+            error,
+            CloudLocalError::MissingEntryPoint {
+                service: "worker",
+                action: "start",
+                entry: "oqtopus-cloud-worker",
+            }
+        ));
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn a_cloud_without_a_backend_directory_cannot_run_infra() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let environment = environment(root.path(), Some("v1.8.0"));
+        let cloud = root.path().join("releases/cloud-v1.8.0");
+        fs::create_dir_all(cloud.join(".venv")).expect("create cloud fixture");
+        fs::write(
+            cloud.join("pyproject.toml"),
+            "[project.scripts]\noqtopus-cloud-infra = 'a:main'\n",
+        )
+        .expect("write pyproject fixture");
+
+        let error = infra_command(&environment, "status").expect_err("no backend directory");
+
+        assert!(matches!(
+            &error,
+            CloudLocalError::InfraDirectoryNotFound { action: "status", path }
+                if *path == cloud.join("backend")
+        ));
+        assert!(error.source().is_none());
+    }
 
     fn parse(output: &str) -> DatabaseStatus {
         classify_database(output.lines().filter_map(parse_infra_status_line).collect())

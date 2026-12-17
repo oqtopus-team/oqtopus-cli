@@ -4,19 +4,20 @@ use std::io::Write;
 
 use crate::args::is_help;
 use crate::environment::validate_named_environment;
-use crate::error;
+use crate::error::Error;
 use crate::operations::{
     OperationKind, OperationOutcome, find_component, install_release, install_version, success,
     uninstall, usage,
 };
 use crate::progress::Reporter;
 
+use super::CloudLocalError;
 use super::components::COMPONENTS;
 
 pub(crate) fn cloud_local_install<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     if is_help(args) {
         return Ok(usage(OperationKind::CloudLocalInstall, 0));
     }
@@ -27,7 +28,10 @@ pub(crate) fn cloud_local_install<W: Write>(
     let mut version = "";
     for arg in &args[1..] {
         if arg.starts_with('-') {
-            return Err(format!("unknown install option: {arg}"));
+            return Err(CloudLocalError::UnknownInstallOption {
+                option: arg.clone(),
+            }
+            .into());
         } else if !version.is_empty() {
             return Ok(usage(OperationKind::CloudLocalInstall, 1));
         } else {
@@ -37,32 +41,31 @@ pub(crate) fn cloud_local_install<W: Write>(
     let mut reporter = Reporter::new(out);
     if component_name == "all" {
         if !version.is_empty() {
-            return Err(
-                "oqtopus cloud-local install all does not accept a version argument.".into(),
-            );
+            return Err(CloudLocalError::InstallAllWithVersion {
+                version: version.to_owned(),
+            }
+            .into());
         }
         for component in COMPONENTS {
-            install_release(&environment, component, None, false, &mut reporter)
-                .map_err(error::legacy)?;
+            install_release(&environment, component, None, false, &mut reporter)?;
         }
         return Ok(success());
     }
-    let component = find_component(&COMPONENTS, component_name).map_err(error::legacy)?;
+    let component = find_component(&COMPONENTS, component_name)?;
     install_version(
         &environment,
         component,
         (!version.is_empty()).then_some(version),
         false,
         &mut reporter,
-    )
-    .map_err(error::legacy)?;
+    )?;
     Ok(success())
 }
 
 pub(crate) fn cloud_local_uninstall<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     if is_help(args) {
         return Ok(usage(OperationKind::CloudLocalUninstall, 0));
     }
@@ -70,15 +73,15 @@ pub(crate) fn cloud_local_uninstall<W: Write>(
     if args.len() != 2 || args[0].is_empty() || args[1].is_empty() {
         return Ok(usage(OperationKind::CloudLocalUninstall, 1));
     }
-    let component = find_component(&COMPONENTS, &args[0]).map_err(error::legacy)?;
-    uninstall(&environment, component, &args[1], &mut Reporter::new(out)).map_err(error::legacy)?;
+    let component = find_component(&COMPONENTS, &args[0])?;
+    uninstall(&environment, component, &args[1], &mut Reporter::new(out))?;
     Ok(success())
 }
 
 pub(crate) fn cloud_local_update<W: Write>(
     args: &[String],
     out: &mut W,
-) -> Result<OperationOutcome, String> {
+) -> Result<OperationOutcome, Error> {
     if is_help(args) {
         return Ok(usage(OperationKind::CloudLocalUpdate, 0));
     }
@@ -86,14 +89,13 @@ pub(crate) fn cloud_local_update<W: Write>(
     if args.len() != 1 || args[0].is_empty() {
         return Ok(usage(OperationKind::CloudLocalUpdate, 1));
     }
-    let component = find_component(&COMPONENTS, &args[0]).map_err(error::legacy)?;
+    let component = find_component(&COMPONENTS, &args[0])?;
     install_release(
         &environment,
         component,
         None,
         false,
         &mut Reporter::new(out),
-    )
-    .map_err(error::legacy)?;
+    )?;
     Ok(success())
 }
