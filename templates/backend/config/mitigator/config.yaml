@@ -7,3 +7,9 @@ proto: # Settings for gRPC server
   grpc_options:
     - ["grpc.max_receive_message_length", ${GRPC_MAX_RECEIVE_MESSAGE_LENGTH, 4194304}]
     - ["grpc.max_send_message_length", ${GRPC_MAX_SEND_MESSAGE_LENGTH, 4194304}]
+
+qcxt:
+  max_cuts: ${MAX_CUTS, 3} # Maximum number of CX gate cuts
+  fidelity_threshold: ${FIDELITY_THRESHOLD, 0.96} # CX fidelity below which gates are prioritized for cuts
+  min_partition_ratio: ${MIN_PARTITION_RATIO, 0.0} # Minimum fraction of total qubit fidelity in each partition
+  max_non_clifford_qubits: ${MAX_NON_CLIFFORD_QUBITS, 12} # Maximum number of used qubits for non-Clifford circuits
