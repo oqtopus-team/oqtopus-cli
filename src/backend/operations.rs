@@ -4,6 +4,7 @@ use std::io::Write;
 
 use crate::args::is_help;
 use crate::environment::{Environment, validate_environment};
+use crate::error;
 use crate::metadata::metadata_get;
 use crate::operations::{
     ComponentKind, OperationKind, OperationOutcome, build_sse_runtime, component_complete,
@@ -60,7 +61,8 @@ fn install_all<W: Write>(
     reporter: &mut Reporter<'_, W>,
 ) -> Result<OperationOutcome, String> {
     for component in COMPONENTS {
-        install_release(environment, component, None, skip_sse_build, reporter)?;
+        install_release(environment, component, None, skip_sse_build, reporter)
+            .map_err(error::legacy)?;
     }
     Ok(success())
 }
@@ -75,8 +77,9 @@ fn install_component<W: Write>(
     if skip_sse_build && component_name != "engine" {
         return Err("--skip-sse-build is only supported for 'engine' and 'all'.".into());
     }
-    let component = find_component(&COMPONENTS, component_name)?;
-    install_version(environment, component, version, skip_sse_build, reporter)?;
+    let component = find_component(&COMPONENTS, component_name).map_err(error::legacy)?;
+    install_version(environment, component, version, skip_sse_build, reporter)
+        .map_err(error::legacy)?;
     Ok(success())
 }
 
@@ -91,9 +94,9 @@ pub(crate) fn backend_uninstall<W: Write>(
     if args.len() != 2 || args[0].is_empty() || args[1].is_empty() {
         return Ok(usage(OperationKind::BackendUninstall, 1));
     }
-    let component = find_component(&COMPONENTS, &args[0])?;
+    let component = find_component(&COMPONENTS, &args[0]).map_err(error::legacy)?;
     let mut reporter = Reporter::new(out);
-    uninstall(&environment, component, &args[1], &mut reporter)?;
+    uninstall(&environment, component, &args[1], &mut reporter).map_err(error::legacy)?;
     Ok(success())
 }
 
@@ -108,14 +111,15 @@ pub(crate) fn backend_update<W: Write>(
     if args.len() != 1 || args[0].is_empty() {
         return Ok(usage(OperationKind::BackendUpdate, 1));
     }
-    let component = find_component(&COMPONENTS, &args[0])?;
+    let component = find_component(&COMPONENTS, &args[0]).map_err(error::legacy)?;
     install_release(
         &environment,
         component,
         None,
         false,
         &mut Reporter::new(out),
-    )?;
+    )
+    .map_err(error::legacy)?;
     Ok(success())
 }
 
@@ -149,6 +153,6 @@ pub(crate) fn backend_build<W: Write>(
             "engine {version} is not completely installed in this backend environment."
         ));
     }
-    build_sse_runtime(&environment, &target, &mut Reporter::new(out))?;
+    build_sse_runtime(&environment, &target, &mut Reporter::new(out)).map_err(error::legacy)?;
     Ok(success())
 }
