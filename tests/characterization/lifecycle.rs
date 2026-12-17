@@ -514,6 +514,33 @@ fn cloud_local_database_lifecycle_delegates_to_infra() {
 }
 
 #[test]
+fn database_progress_is_on_the_stream_before_infra_inherits_it() {
+    let (context, _) = database_context();
+    // Records, at the moment infra starts, what the CLI has already written to the shared stdout.
+    context.write_executable(
+        "uv",
+        "#!/bin/sh\nroot=$(dirname \"$0\")/..\nfor action; do :; done\n{ printf '[%s]\\n' \"$action\"; cat \"$root/stdout\"; } >> \"$root/seen\"\n",
+    );
+    let stdout = fs::File::create(context.root().join("stdout")).expect("create stdout file");
+
+    let status = context
+        .rust_command(["cloud-local", "restart", "db"])
+        .stdout(stdout)
+        .status()
+        .expect("restart db");
+
+    assert!(status.success());
+    assert_eq!(
+        fs::read_to_string(context.root().join("seen")).expect("read infra observations"),
+        "[stop]\nStopping db\n[start]\nStopping db\nStopped db\nStarting db\n"
+    );
+    assert_eq!(
+        fs::read_to_string(context.root().join("stdout")).expect("read stdout"),
+        "Stopping db\nStopped db\nStarting db\nStarted db\n"
+    );
+}
+
+#[test]
 fn cloud_local_all_preserves_lifecycle_order() {
     let (context, _) = database_context();
     for (service, _) in CLOUD_ENTRIES {

@@ -79,7 +79,7 @@ flowchart TB
         environment["environment<br/>environment validation"]
         metadata["metadata<br/>UTF-8 metadata editing"]
         service["service<br/>PID inspection, start lock, spawn, stop"]
-        lifecycle["lifecycle<br/>result types and progress-line helper"]
+        lifecycle["lifecycle<br/>lifecycle result types"]
         operations["operations<br/>install, update support, remove, build"]
         versions["versions<br/>component version discovery"]
         remote["remote<br/>HTTP and Git ref discovery"]
@@ -110,6 +110,8 @@ flowchart TB
     operations --> remote
     operations --> archive
     operations --> progress
+    service --> progress
+    domains --> progress
     versions --> metadata
     versions --> remote
     init --> remote
@@ -117,8 +119,9 @@ flowchart TB
 ```
 
 Command-specific results return to `cli` for rendering through `text`. Progress
-can be written during execution through `progress` or explicit flushed writes;
-it does not wait for final result rendering. `version` describes the CLI binary,
+is written during execution through `progress`, which flushes every update,
+including one without a trailing newline, and is flushed before a child
+process inherits the stream; it does not wait for final result rendering. `version` describes the CLI binary,
 while `versions` discovers component releases and installed versions.
 
 Entry points: [main](../src/main.rs), [cli](../src/cli.rs),
