@@ -1,13 +1,15 @@
-//! Existing text representation of command results.
+//! Existing text representation of command results and errors.
 //!
 //! Command logic returns data; these functions own text formatting and write to the sink chosen
 //! by the entrypoint. They do not select routes or execute commands.
 
+use std::fmt;
 use std::io::{self, Write};
 
 use crate::backend::{BackendDeviceStatus, BackendInfo, BackendStatus};
 use crate::cloud_local::{CloudLocalInfo, CloudLocalStatus, DatabaseStatus};
 use crate::completion::{CompletionOutcome, CompletionOutput};
+use crate::error::Error;
 use crate::init::{InitOutcome, InitOutput};
 use crate::lifecycle::{LifecycleKind, LifecycleOutcome, LifecycleOutput};
 use crate::manager::{ManagerInfo, ManagerStatus};
@@ -348,7 +350,24 @@ pub(crate) fn write_completion(out: &mut impl Write, result: &CompletionOutcome)
     out.flush()
 }
 
-pub(crate) fn write_error(out: &mut impl Write, message: &str) -> io::Result<()> {
-    writeln!(out, "Error: {message}")?;
+/// The message and hint lines of an error, without the `Error: ` prefix or the trailing newline.
+///
+/// While messages still spell out their causes (see `design/error.md`), this prints only the
+/// top-level message: it neither walks the `source()` chain nor escapes control characters.
+pub(crate) struct Report<'a>(pub(crate) &'a Error);
+
+impl fmt::Display for Report<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)?;
+        for line in self.0.hint() {
+            write!(f, "\n{line}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes one `Error:` report and flushes.
+pub(crate) fn write_error(out: &mut impl Write, error: &Error) -> io::Result<()> {
+    writeln!(out, "Error: {}", Report(error))?;
     out.flush()
 }

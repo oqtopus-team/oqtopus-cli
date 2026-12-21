@@ -82,3 +82,26 @@ fn empty_command_words_show_help() {
         assert_eq!(empty.stdout, help.stdout);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_result_write_is_reported_once_with_its_cause() {
+    // `/dev/full` accepts the open but fails every write with ENOSPC, so the help text cannot be
+    // written and the failure, including the OS error, is reported on stderr.
+    let stdout = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full should exist on Linux");
+    let output = Command::new(env!("CARGO_BIN_EXE_oqtopus"))
+        .arg("help")
+        .stdout(stdout)
+        .output()
+        .expect("Rust CLI should run");
+
+    let cause = std::io::Error::from_raw_os_error(libc::ENOSPC);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("Error: failed to write help: {cause}\n")
+    );
+}
