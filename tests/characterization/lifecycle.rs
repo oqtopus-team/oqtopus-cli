@@ -514,9 +514,10 @@ fn cloud_local_database_lifecycle_delegates_to_infra() {
 }
 
 #[test]
-fn database_progress_is_on_the_stream_before_infra_inherits_it() {
+fn database_restart_progress_is_in_order() {
     let (context, _) = database_context();
-    // Records, at the moment infra starts, what the CLI has already written to the shared stdout.
+    // Record which progress lines are visible at each infra invocation. The BufferedSink tests
+    // in progress.rs verify explicit flushing independently of stdout's line buffering.
     context.write_executable(
         "uv",
         "#!/bin/sh\nroot=$(dirname \"$0\")/..\nfor action; do :; done\n{ printf '[%s]\\n' \"$action\"; cat \"$root/stdout\"; } >> \"$root/seen\"\n",

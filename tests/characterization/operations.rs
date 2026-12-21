@@ -181,7 +181,7 @@ fn backend_build_streams_docker_output_in_order() {
 }
 
 #[test]
-fn build_progress_is_on_the_stream_before_docker_inherits_it() {
+fn build_progress_and_docker_output_are_in_order() {
     let context = TestContext::new();
     context.create_environment(
         EnvironmentTemplate::Backend,
@@ -201,7 +201,8 @@ fn build_progress_is_on_the_stream_before_docker_inherits_it() {
         "SSE_CONTAINER_IMAGE='example/sse:1'\n",
     )
     .unwrap();
-    // Records, at the moment docker starts, what the CLI has already written to the shared stdout.
+    // Record the progress visible when Docker starts. The BufferedSink tests in progress.rs
+    // verify explicit flushing independently of stdout's line buffering.
     context.write_executable(
         "docker",
         "#!/bin/sh\nroot=$(dirname \"$0\")/..\ncat \"$root/stdout\" > \"$root/seen\"\necho 'docker output'\n",
