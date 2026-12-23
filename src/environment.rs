@@ -9,11 +9,20 @@ use crate::metadata::{ReadMetadataError, metadata_get, migrate_metadata_keys, re
 /// Failure to validate the current directory as an environment for one template.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EnvironmentError {
-    /// The current directory has no `.metadata` file.
+    /// The current directory has no regular `.metadata` file.
     ///
     /// `error::Error::hint` adds the line naming the expected template.
     #[error(".metadata not found.")]
     MetadataNotFound { template: &'static str },
+    /// The file type of `.metadata` could not be checked.
+    ///
+    /// The CLI reports the same message and hint as for a missing file.
+    #[error(".metadata not found.")]
+    InspectMetadata {
+        template: &'static str,
+        #[source]
+        cause: io::Error,
+    },
     /// `.metadata` exists but is not UTF-8 text.
     #[error(transparent)]
     InvalidMetadata(ReadMetadataError),
@@ -134,7 +143,19 @@ fn validated_metadata(
     template_name: &'static str,
 ) -> Result<ValidatedMetadata, EnvironmentError> {
     let path = &directory.join(".metadata");
-    if !path.is_file() {
+    let file_metadata = fs::metadata(path).map_err(|cause| {
+        if cause.kind() == io::ErrorKind::NotFound {
+            EnvironmentError::MetadataNotFound {
+                template: template_name,
+            }
+        } else {
+            EnvironmentError::InspectMetadata {
+                template: template_name,
+                cause,
+            }
+        }
+    })?;
+    if !file_metadata.is_file() {
         return Err(EnvironmentError::MetadataNotFound {
             template: template_name,
         });
@@ -183,7 +204,7 @@ mod tests {
     use std::error::Error as _;
     use std::fs;
     use std::io;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
     use super::{EnvironmentError, validated_metadata};
@@ -227,6 +248,44 @@ mod tests {
                 template: "backend"
             })
         ));
+    }
+
+    #[test]
+    fn a_non_regular_metadata_file_is_treated_as_missing() {
+        let directory = directory();
+        fs::create_dir(directory.path().join(".metadata")).expect("create metadata directory");
+
+        assert!(matches!(
+            validated_metadata(directory.path(), "backend"),
+            Err(EnvironmentError::MetadataNotFound {
+                template: "backend"
+            })
+        ));
+    }
+
+    #[test]
+    fn a_metadata_inspection_failure_keeps_its_io_cause() {
+        let directory = directory();
+        symlink(".metadata", directory.path().join(".metadata")).expect("create symlink loop");
+
+        let Err(error) = validated_metadata(directory.path(), "backend") else {
+            panic!("metadata in a symlink loop was accepted");
+        };
+
+        assert!(matches!(
+            error,
+            EnvironmentError::InspectMetadata {
+                template: "backend",
+                ..
+            }
+        ));
+        assert_eq!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ELOOP)
+        );
     }
 
     #[test]

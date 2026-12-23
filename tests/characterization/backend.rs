@@ -2,7 +2,7 @@ use std::ffi::CString;
 use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -269,8 +269,21 @@ fn backend_info_outputs_metadata() {
     insta::assert_snapshot!("backend_info", context.render_output(&output));
 }
 
-// These cases exercise intentional Rust compatibility changes, so they always run Rust even
-// when the characterization subject is Bash.
+#[test]
+fn backend_info_keeps_the_missing_metadata_diagnostic_on_inspection_failure() {
+    let context = TestContext::new();
+    symlink(".metadata", context.work_dir().join(".metadata")).expect("create symlink loop");
+
+    let output = context.run_snapshot_subject(["backend", "info"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"Error: .metadata not found.\nThis directory is not an OQTOPUS backend environment.\n"
+    );
+}
+
 #[test]
 fn backend_info_rejects_bare_template_key() {
     let context = TestContext::new();

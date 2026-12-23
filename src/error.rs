@@ -48,7 +48,10 @@ impl Error {
     /// The lines a report prints after the message, each on its own line.
     pub(crate) fn hint(&self) -> Vec<String> {
         match self {
-            Error::Environment(EnvironmentError::MetadataNotFound { template }) => {
+            Error::Environment(
+                EnvironmentError::MetadataNotFound { template }
+                | EnvironmentError::InspectMetadata { template, .. },
+            ) => {
                 vec![format!(
                     "This directory is not an OQTOPUS {template} environment."
                 )]
