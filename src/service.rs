@@ -1271,6 +1271,15 @@ mod tests {
         assert!(lock_is_free(directory.path()));
     }
 
+    #[test]
+    fn stop_polling_allows_five_seconds_for_exit() {
+        assert_eq!(
+            STOP_POLL_INTERVAL * STOP_POLLS,
+            Duration::from_secs(5),
+            "the CLI reports a five-second stop timeout"
+        );
+    }
+
     /// The exit-check interval of the stop tests: short, but long enough for a TERM-ed child to
     /// be reaped before the stop gives up.
     const TEST_POLL: Duration = Duration::from_millis(100);
