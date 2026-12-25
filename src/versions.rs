@@ -4,9 +4,33 @@ use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::error;
 use crate::metadata::{ReadMetadataError, metadata_get, read_metadata};
-use crate::remote::{fetch_remote_tags, remote_refs_url};
+use crate::remote::{ListTagsError, fetch_remote_tags, remote_refs_url};
+
+/// A failure of the `versions` command to discover a component's versions.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VersionsError {
+    /// The current directory's `.metadata` exists but cannot be decoded.
+    #[error("{cause}")]
+    ReadMetadata {
+        #[source]
+        cause: ReadMetadataError,
+    },
+    /// The repository's tags could not be listed, including when it advertises none.
+    #[error("failed to query GitHub tags API: {url}")]
+    ListTags {
+        repository: String,
+        url: String,
+        #[source]
+        cause: Box<ListTagsError>,
+    },
+    /// The repository advertises tags, but none of them is a stable release.
+    #[error("no stable versions found for {component}.")]
+    NoStableVersions {
+        component: &'static str,
+        repository: String,
+    },
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum VersionsKind {
@@ -55,16 +79,39 @@ pub(crate) fn list_versions(
     repository: &str,
     binding_key: &str,
     environment: Option<OptionalEnvironment>,
-) -> Result<VersionsOutcome, String> {
-    let canonical_url = remote_refs_url(repository);
-    let advertised_tags = fetch_remote_tags(repository)
-        .map_err(|_| format!("failed to query GitHub tags API: {canonical_url}"))?;
+) -> Result<VersionsOutcome, VersionsError> {
+    let advertised_tags =
+        fetch_remote_tags(repository).map_err(|cause| VersionsError::ListTags {
+            repository: repository.to_owned(),
+            url: remote_refs_url(repository),
+            cause: Box::new(cause),
+        })?;
+    version_list(
+        component,
+        repository,
+        binding_key,
+        advertised_tags,
+        environment,
+    )
+}
+
+/// Merges the tags a repository advertises with the environment's binding and installed versions.
+fn version_list(
+    component: &'static str,
+    repository: &str,
+    binding_key: &str,
+    advertised_tags: Vec<String>,
+    environment: Option<OptionalEnvironment>,
+) -> Result<VersionsOutcome, VersionsError> {
     let remote_tags: Vec<_> = advertised_tags
         .into_iter()
         .filter(|tag| parse_stable(tag).is_some())
         .collect();
     if remote_tags.is_empty() {
-        return Err(format!("no stable versions found for {component}."));
+        return Err(VersionsError::NoStableVersions {
+            component,
+            repository: repository.to_owned(),
+        });
     }
 
     let current = environment
@@ -103,6 +150,11 @@ pub(crate) fn list_versions(
     })
 }
 
+/// Lists the release versions of `component` under the shared install root.
+///
+/// Absence by contract: an install root that cannot be read, and an entry that cannot be read or
+/// whose name is not UTF-8, contribute no versions. The installed markers only annotate the remote
+/// listing, so they never fail the command.
 fn installed_versions(install_root: &Path, component: &str) -> Vec<String> {
     let prefix = format!("{component}-");
     let Ok(entries) = fs::read_dir(install_root) else {
@@ -193,18 +245,12 @@ impl OptionalEnvironment {
     /// A directory that is not this template's environment simply supplies no context, so the
     /// command still lists the remote versions. Metadata that cannot be decoded is reported
     /// instead: `versions` must not silently drop the markers of an environment it cannot read.
-    pub(crate) fn load(template_name: &str, require_name: bool) -> Result<Option<Self>, String> {
-        let path = Path::new(".metadata");
-        if !path.is_file() {
+    pub(crate) fn load(
+        template_name: &str,
+        require_name: bool,
+    ) -> Result<Option<Self>, VersionsError> {
+        let Some(metadata) = read_context_metadata(Path::new(".metadata"))? else {
             return Ok(None);
-        }
-        let metadata = match read_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error @ ReadMetadataError::InvalidUtf8 { .. }) => {
-                return Err(error::legacy(error));
-            }
-            // Ignored by contract: an unreadable file supplies no context, like an absent one.
-            Err(ReadMetadataError::Read { .. }) => return Ok(None),
         };
         Ok(Self::from_metadata(metadata, template_name, require_name))
     }
@@ -236,9 +282,160 @@ impl OptionalEnvironment {
     }
 }
 
+/// Reads the metadata at `path`, or `None` when the file supplies no context.
+fn read_context_metadata(path: &Path) -> Result<Option<String>, VersionsError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    match read_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(cause @ ReadMetadataError::InvalidUtf8 { .. }) => {
+            Err(VersionsError::ReadMetadata { cause })
+        }
+        // Ignored by contract: an unreadable file supplies no context, like an absent one.
+        Err(ReadMetadataError::Read { .. }) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compare_tags;
+    use std::error::Error as _;
+    use std::fs;
+
+    use super::*;
+    use crate::error::{self, Error};
+
+    fn tags(tags: &[&str]) -> Vec<String> {
+        tags.iter().map(|tag| (*tag).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_repository_without_stable_tags_is_reported_with_its_component() {
+        let result = version_list(
+            "engine",
+            "oqtopus-team/oqtopus-engine",
+            "engine_version",
+            tags(&["v2.0.0-rc.1", "nightly"]),
+            None,
+        );
+
+        let Err(error) = result else {
+            panic!("no stable tag must fail");
+        };
+        assert!(matches!(
+            &error,
+            VersionsError::NoStableVersions {
+                component: "engine",
+                repository,
+            } if repository == "oqtopus-team/oqtopus-engine"
+        ));
+        assert_eq!(error::legacy(error), "no stable versions found for engine.");
+    }
+
+    #[test]
+    fn stable_tags_are_listed_newest_first_without_an_environment() {
+        let Ok(outcome) = version_list(
+            "engine",
+            "oqtopus-team/oqtopus-engine",
+            "engine_version",
+            tags(&["v1.0.0", "v2.0.0-rc.1", "v1.10.0"]),
+            None,
+        ) else {
+            panic!("stable tags must list");
+        };
+
+        assert_eq!(outcome.exit_code(), 0);
+        let VersionsOutput::List(list) = outcome.output else {
+            panic!("a listing is not usage");
+        };
+        let listed: Vec<_> = list
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.tag.as_str(),
+                    entry.current,
+                    entry.installed,
+                    entry.remote,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("v1.10.0", false, false, true),
+                ("v1.0.0", false, false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tag_listing_failure_keeps_the_repository_url_and_cause() {
+        let repository = "oqtopus-team/oqtopus-engine";
+        let error = VersionsError::ListTags {
+            repository: repository.to_owned(),
+            url: remote_refs_url(repository),
+            cause: Box::new(ListTagsError::NoTags {
+                repository: repository.to_owned(),
+            }),
+        };
+
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<Box<ListTagsError>>())
+                .map(Box::as_ref),
+            Some(ListTagsError::NoTags { .. })
+        ));
+        let error = Error::from(error);
+        assert!(error.hint().is_empty());
+        assert_eq!(
+            error.to_string(),
+            "failed to query GitHub tags API: \
+             https://github.com/oqtopus-team/oqtopus-engine.git/info/refs?service=git-upload-pack"
+        );
+    }
+
+    #[test]
+    fn undecodable_metadata_is_reported_with_its_read_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".metadata");
+        fs::write(&path, b"template=backend\n\xff\n").unwrap();
+
+        let result = read_context_metadata(&path);
+
+        let Err(error) = result else {
+            panic!("invalid UTF-8 must fail");
+        };
+        assert!(matches!(
+            &error,
+            VersionsError::ReadMetadata {
+                cause: ReadMetadataError::InvalidUtf8 { path: failed, .. },
+            } if *failed == path
+        ));
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<ReadMetadataError>()),
+            Some(ReadMetadataError::InvalidUtf8 { .. })
+        ));
+        assert_eq!(
+            error::legacy(error),
+            "invalid .metadata: file is not valid UTF-8."
+        );
+    }
+
+    #[test]
+    fn absent_metadata_supplies_no_context() {
+        let directory = tempfile::tempdir().unwrap();
+
+        assert!(matches!(
+            read_context_metadata(&directory.path().join(".metadata")),
+            Ok(None)
+        ));
+        // A directory named `.metadata` is not a metadata file either.
+        assert!(matches!(read_context_metadata(directory.path()), Ok(None)));
+    }
 
     #[test]
     fn orders_branches_then_semver_without_integer_overflow() {
