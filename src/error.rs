@@ -14,6 +14,7 @@ use std::io;
 use crate::environment::EnvironmentError;
 use crate::init::InitError;
 use crate::metadata::ReadMetadataError;
+use crate::operations::OperationError;
 use crate::process::ChildError;
 use crate::progress::ProgressError;
 use crate::text::Report;
@@ -50,6 +51,9 @@ pub(crate) enum Error {
     /// `oqtopus init` could not create the environment.
     #[error(transparent)]
     Init(#[from] InitError),
+    /// Installing, removing, updating, or building a component failed.
+    #[error(transparent)]
+    Operation(#[from] OperationError),
 }
 
 impl Error {
@@ -108,7 +112,8 @@ impl Error {
             | Error::ReadMetadata(_)
             | Error::Child(_)
             | Error::Progress(_)
-            | Error::Versions(_) => Vec::new(),
+            | Error::Versions(_)
+            | Error::Operation(_) => Vec::new(),
         }
     }
 }
