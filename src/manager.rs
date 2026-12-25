@@ -10,6 +10,7 @@ pub(crate) use operations::{manager_install, manager_uninstall, manager_update};
 pub(crate) use versions::manager_versions;
 
 use crate::environment::validate_environment;
+use crate::error;
 use crate::service::{ServiceStatus, running_pid};
 
 pub(crate) struct ManagerInfo {
@@ -25,9 +26,11 @@ pub(crate) fn manager_info(args: &[String]) -> Result<ManagerInfo, String> {
         return Err("oqtopus manager info does not accept arguments.".to_owned());
     }
 
-    validate_environment("manager").map(|environment| ManagerInfo {
-        metadata: environment.metadata,
-    })
+    validate_environment("manager")
+        .map(|environment| ManagerInfo {
+            metadata: environment.metadata,
+        })
+        .map_err(error::legacy)
 }
 
 pub(crate) fn manager_status(args: &[String]) -> Result<ManagerStatus, String> {

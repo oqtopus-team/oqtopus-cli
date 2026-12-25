@@ -14,6 +14,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::environment::validate_environment;
+use crate::error;
 use crate::service::{ServiceStatus, running_pid};
 use services::BackendService;
 
@@ -50,9 +51,11 @@ pub(crate) fn backend_info(args: &[String]) -> Result<BackendInfo, String> {
         return Err("oqtopus backend info does not accept arguments.".to_owned());
     }
 
-    validate_environment("backend").map(|environment| BackendInfo {
-        metadata: environment.metadata,
-    })
+    validate_environment("backend")
+        .map(|environment| BackendInfo {
+            metadata: environment.metadata,
+        })
+        .map_err(error::legacy)
 }
 
 /// Returns the observed process state of each managed backend service.
