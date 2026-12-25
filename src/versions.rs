@@ -303,7 +303,15 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::error::{self, Error};
+    use crate::error::Error;
+    use crate::text::write_error;
+
+    /// The bytes `write_error` produces for `error`.
+    fn written(error: &Error) -> String {
+        let mut out = Vec::new();
+        write_error(&mut out, error).expect("write to a vector");
+        String::from_utf8(out).expect("reports are UTF-8")
+    }
 
     fn tags(tags: &[&str]) -> Vec<String> {
         tags.iter().map(|tag| (*tag).to_owned()).collect()
@@ -329,7 +337,10 @@ mod tests {
                 repository,
             } if repository == "oqtopus-team/oqtopus-engine"
         ));
-        assert_eq!(error::legacy(error), "no stable versions found for engine.");
+        assert_eq!(
+            written(&Error::from(error)),
+            "Error: no stable versions found for engine.\n"
+        );
     }
 
     #[test]
@@ -420,8 +431,8 @@ mod tests {
             Some(ReadMetadataError::InvalidUtf8 { .. })
         ));
         assert_eq!(
-            error::legacy(error),
-            "invalid .metadata: file is not valid UTF-8."
+            written(&Error::from(error)),
+            "Error: invalid .metadata: file is not valid UTF-8.\n"
         );
     }
 

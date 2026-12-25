@@ -33,17 +33,11 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
-    let args: Result<Vec<String>, _> = env::args_os()
-        .skip(1)
-        .map(|arg| arg.into_string())
-        .collect();
-    let args = match args {
+    let args = match args::decode_args(env::args_os().skip(1)) {
         Ok(args) => args,
-        Err(_) => {
-            let _ = text::write_error(
-                &mut std::io::stderr().lock(),
-                &error::Error::from("command-line arguments must be valid UTF-8.".to_owned()),
-            );
+        Err(error) => {
+            // Nothing is left to report a failure to write this report to.
+            let _ = text::write_error(&mut std::io::stderr().lock(), &error.into());
             std::process::exit(1);
         }
     };

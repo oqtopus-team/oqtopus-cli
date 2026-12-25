@@ -1,7 +1,9 @@
 # Rust CLI error handling
 
-> **Status:** proposed. Nothing here is implemented yet. The migration toward
-> it is planned in [Rust migration](rust_migration.md#typed-error-handling).
+> **Status:** stage 1 implemented: every failure is a typed error, and output
+> is unchanged. Stage 2, the final report text described under
+> [Rendering](#rendering) and [Message text](#message-text), is pending. The
+> stages are planned in [Rust migration](rust_migration.md#typed-error-handling).
 
 This document defines how the CLI represents, words, and reports errors. It
 fills the error-handling item that

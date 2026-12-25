@@ -728,8 +728,16 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::error::{self, Error};
+    use crate::error::Error;
     use crate::remote::FetchError;
+    use crate::text::write_error;
+
+    /// The bytes `write_error` produces for `error`.
+    fn written(error: &Error) -> String {
+        let mut out = Vec::new();
+        write_error(&mut out, error).expect("write to a vector");
+        String::from_utf8(out).expect("reports are UTF-8")
+    }
 
     const ENGINE: Component = Component {
         name: "engine",
@@ -952,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn an_operation_error_through_legacy_writes_its_message() {
+    fn an_operation_error_writes_its_message() {
         let error = OperationError::ReleaseNotFound {
             path: "/srv/installs/engine-v1.0.0".into(),
         };
@@ -961,7 +969,7 @@ mod tests {
         let error = Error::from(error);
         assert!(matches!(error, Error::Operation(_)));
         assert!(error.hint().is_empty());
-        assert_eq!(error::legacy(error), message);
+        assert_eq!(written(&error), format!("Error: {message}\n"));
         assert_eq!(
             message,
             "installed release not found: /srv/installs/engine-v1.0.0"

@@ -71,16 +71,24 @@ const UV_RUN: [&str; 2] = ["run", "--no-sync"];
 /// and runs anyway, so the command would fail later on an import error. The empty environment
 /// would also satisfy install's completeness check, which would then reuse the broken
 /// installation instead of replacing it. Call this before any [`UV_RUN`] command for `project`.
-pub(crate) fn ensure_project_environment(project: &Path) -> Result<(), String> {
+pub(crate) fn ensure_project_environment(project: &Path) -> Result<(), ProjectEnvironmentError> {
     let environment = project.join(".venv");
     if environment.is_dir() {
         Ok(())
     } else {
-        Err(format!(
-            "Python environment not found: {}. Install the component again to recreate it.",
-            environment.display()
-        ))
+        Err(ProjectEnvironmentError::NotFound { environment })
     }
+}
+
+/// Why a project cannot run under `uv run --no-sync`.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProjectEnvironmentError {
+    /// The project's `.venv` directory, at `environment`, does not exist.
+    #[error(
+        "Python environment not found: {}. Install the component again to recreate it.",
+        .environment.display()
+    )]
+    NotFound { environment: PathBuf },
 }
 
 /// A one-shot `uv run --no-sync --project <project>` step run directly by the CLI.
@@ -783,6 +791,7 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 mod tests {
     use super::*;
     use crate::error;
+    use crate::text::Report;
     use std::error::Error as _;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1000,7 +1009,7 @@ mod tests {
         ));
         assert!(error.source().is_none());
         assert_eq!(
-            error::legacy(error::Error::Start(error)),
+            Report(&error::Error::Start(error)).to_string(),
             format!(
                 "cannot start 'core'. Another start operation is already in progress (PID {owner})."
             )
@@ -1461,5 +1470,29 @@ mod tests {
                 .and_then(io::Error::raw_os_error),
             Some(libc::ESRCH)
         );
+    }
+
+    #[test]
+    fn a_project_without_venv_names_the_missing_environment() {
+        let project = tempfile::tempdir().expect("create project fixture");
+
+        let error = ensure_project_environment(project.path()).expect_err("no .venv exists");
+
+        let expected = project.path().join(".venv");
+        assert!(matches!(
+            &error,
+            ProjectEnvironmentError::NotFound { environment } if *environment == expected
+        ));
+        assert!(error.source().is_none());
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Python environment not found: {}. Install the component again to recreate it.",
+                expected.display()
+            )
+        );
+
+        fs::create_dir(&expected).expect("create .venv");
+        assert!(ensure_project_environment(project.path()).is_ok());
     }
 }
