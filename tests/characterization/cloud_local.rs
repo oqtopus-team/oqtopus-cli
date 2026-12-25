@@ -459,3 +459,45 @@ fn cloud_local_status_resolves_a_branch_installation_inside_the_environment() {
         "{invocation}"
     );
 }
+
+#[test]
+fn cloud_local_db_start_and_stop_report_a_failed_infra_command() {
+    let context = TestContext::new();
+    context.create_environment(
+        EnvironmentTemplate::CloudLocal,
+        &[("cloud_local_cloud_version", "v1.8.0")],
+    );
+    install_infra_cloud(&context, &release_dir(&context), "", 0);
+    context.install_fake_docker();
+
+    for (action, before, after) in [
+        ("start", "Starting db", "Started db"),
+        ("stop", "Stopping db", "Stopped db"),
+    ] {
+        set_infra_reply(&context, "", 0);
+        let output = context.run_snapshot_subject(["cloud-local", action, "db"]);
+        assert!(output.status.success(), "{action}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{before}\n{after}\n")
+        );
+        // The infra command inherits stderr, so its diagnostics reach the user.
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "infra: diagnostic on stderr\n"
+        );
+
+        // A non-zero exit is reported in the CLI's own words after the command's output.
+        set_infra_reply(&context, "", 1);
+        let output = context.run_snapshot_subject(["cloud-local", action, "db"]);
+        assert_eq!(output.status.code(), Some(1), "{action}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{before}\n")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("infra: diagnostic on stderr\nError: failed to {action} db.\n")
+        );
+    }
+}
