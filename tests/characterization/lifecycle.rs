@@ -247,6 +247,13 @@ fn process_services_start_and_stop_without_fallback() {
             );
         }
 
+        let service = if template == EnvironmentTemplate::Manager {
+            "manager"
+        } else {
+            stop_args[2]
+        };
+        let pid = fs::read_to_string(context.work_dir().join(format!("pids/{service}.pid")))
+            .expect("read published PID");
         let stopped = context
             .rust_command(stop_args)
             .output()
@@ -256,7 +263,20 @@ fn process_services_start_and_stop_without_fallback() {
             "{}",
             String::from_utf8_lossy(&stopped.stderr)
         );
-        assert!(String::from_utf8_lossy(&stopped.stdout).contains("Stopped"));
+        // Only cloud-local names the PID it stopped.
+        let expected_stop = if template == EnvironmentTemplate::CloudLocal {
+            format!("Stopped {service} (PID {})\n", pid.trim_end())
+        } else {
+            format!("Stopped {service}\n")
+        };
+        assert_eq!(String::from_utf8_lossy(&stopped.stdout), expected_stop);
+        assert!(stopped.stderr.is_empty());
+        assert!(
+            !context
+                .work_dir()
+                .join(format!("pids/{service}.pid"))
+                .exists()
+        );
     }
 }
 
@@ -877,6 +897,93 @@ fn cloud_local_stop_all_reports_a_failure_in_sequence_with_child_output() {
             },
             1,
             &expected,
+        );
+    }
+}
+
+/// Stopping one service that is not running writes the domain's line on stdout and succeeds.
+#[test]
+fn stopping_one_absent_service_writes_one_line_on_stdout() {
+    for (template, args, line) in [
+        (
+            EnvironmentTemplate::Backend,
+            &["backend", "stop", "core"][..],
+            "core: Stopped\n",
+        ),
+        (
+            EnvironmentTemplate::CloudLocal,
+            &["cloud-local", "stop", "worker"],
+            "worker is not running.\n",
+        ),
+        (
+            EnvironmentTemplate::Manager,
+            &["manager", "stop"],
+            "manager: Stopped\n",
+        ),
+    ] {
+        let context = TestContext::new();
+        context.create_environment(template, &[]);
+
+        assert_written(
+            &args.join(" "),
+            || context.rust_command(args),
+            0,
+            &[stdout(line)],
+        );
+    }
+}
+
+/// A failed stop of one service writes one report on stderr and nothing on stdout, and `restart`
+/// starts nothing after it.
+#[test]
+fn a_failed_stop_of_one_service_reports_once_and_starts_nothing() {
+    if bypasses_file_permissions() {
+        return;
+    }
+    for (template, service, args) in [
+        (
+            EnvironmentTemplate::Backend,
+            "core",
+            &["backend", "stop", "core"][..],
+        ),
+        (
+            EnvironmentTemplate::Backend,
+            "core",
+            &["backend", "restart", "core"],
+        ),
+        (
+            EnvironmentTemplate::CloudLocal,
+            "worker",
+            &["cloud-local", "stop", "worker"],
+        ),
+        (
+            EnvironmentTemplate::CloudLocal,
+            "worker",
+            &["cloud-local", "restart", "worker"],
+        ),
+        (
+            EnvironmentTemplate::Manager,
+            "manager",
+            &["manager", "stop"],
+        ),
+        (
+            EnvironmentTemplate::Manager,
+            "manager",
+            &["manager", "restart"],
+        ),
+    ] {
+        let context = TestContext::new();
+        context.create_environment(template, &[]);
+        // The PID file stays, so the second run of `assert_written` fails the same way.
+        let _pids = make_stop_fail(&context, service);
+
+        assert_written(
+            &args.join(" "),
+            || context.rust_command(args),
+            1,
+            &[stderr(
+                "Error: failed to remove stale PID file: Permission denied (os error 13)\n",
+            )],
         );
     }
 }

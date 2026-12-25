@@ -108,7 +108,7 @@ Stopping returns an outcome, and each domain writes its own line, such as
 ```rust
 pub(crate) enum StopOutcome { NotRunning, Stopped { pid: u32 } }
 
-pub(crate) fn stop_process(root: &Path, service: &str) -> Result<StopOutcome, StopError>;
+pub(crate) fn stop_process(root: &Path, service: &'static str) -> Result<StopOutcome, StopError>;
 ```
 
 A failure that any domain words differently, such as `StopError::Signal`,
