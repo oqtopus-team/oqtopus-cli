@@ -17,6 +17,7 @@ use crate::metadata::ReadMetadataError;
 use crate::operations::OperationError;
 use crate::process::ChildError;
 use crate::progress::ProgressError;
+use crate::service::StartError;
 use crate::text::Report;
 use crate::versions::VersionsError;
 
@@ -54,6 +55,10 @@ pub(crate) enum Error {
     /// Installing, removing, updating, or building a component failed.
     #[error(transparent)]
     Operation(#[from] OperationError),
+    /// A managed service could not be started. Deliberately without `#[from]`: a domain words
+    /// some start failures itself, so each caller chooses to reword or to pass through.
+    #[error(transparent)]
+    Start(StartError),
 }
 
 impl Error {
@@ -113,7 +118,8 @@ impl Error {
             | Error::Child(_)
             | Error::Progress(_)
             | Error::Versions(_)
-            | Error::Operation(_) => Vec::new(),
+            | Error::Operation(_)
+            | Error::Start(_) => Vec::new(),
         }
     }
 }

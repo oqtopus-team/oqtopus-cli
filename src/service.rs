@@ -1,4 +1,8 @@
 //! Process state and lifecycle helpers shared by managed services.
+//!
+//! Starting is split in two. [`prepare_start`] takes the start lock and runs the checks every
+//! domain shares; the domain then builds its command and hands it to [`PendingStart::spawn`].
+//! These functions return what happened and [`StartError`]; each domain words the outcome.
 
 use std::collections::HashMap;
 use std::fs;
@@ -7,13 +11,13 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use crate::error;
-use crate::process::ensure_command;
-use crate::progress::Reporter;
+use crate::process::{ChildError, ensure_command};
+use crate::progress::{ProgressError, Reporter};
 
 /// Observed process state for one managed service.
 pub(crate) struct ServiceStatus {
@@ -109,10 +113,18 @@ impl ServiceCommand {
     }
 }
 
-/// Output behavior of a managed child process.
+/// Where a background service writes its standard output and error.
 pub(crate) enum BackgroundOutput {
     Null,
     Log(PathBuf),
+}
+
+/// How a prepared service runs once it is spawned.
+pub(crate) enum StartMode {
+    /// The child inherits the standard streams and the caller waits for it to exit.
+    Foreground,
+    /// The child is detached from the standard streams and must survive its first 200 ms.
+    Background(BackgroundOutput),
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +132,131 @@ pub(crate) enum StopStyle {
     Backend,
     CloudLocal,
     Manager,
+}
+
+/// Starting a managed service failed.
+///
+/// Every variant reads the same for every domain except [`StartError::ExitedImmediately`], which
+/// each domain words itself while keeping this error as the cause.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StartError {
+    /// The `pids` directory that holds the start lock could not be created.
+    #[error("cannot create service PID directory: {cause}")]
+    CreatePidDirectory {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// The persistent start-guard file could not be opened or created.
+    #[error("cannot open service start lock: {cause}")]
+    OpenStartGuard {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// Another caller holds the start lock; `owner` is its PID when that could be read.
+    #[error(
+        "cannot start '{service}'. Another start operation is already in progress{}.",
+        owner_suffix(.owner)
+    )]
+    Busy {
+        service: &'static str,
+        owner: Option<u32>,
+    },
+    /// Locking the start guard failed for a reason other than another holder.
+    #[error("cannot acquire service start lock: {cause}")]
+    LockStartGuard {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// The directory that names the lock owner could not be created.
+    #[error("cannot start '{service}'. Could not acquire start lock: {}", .directory.display())]
+    CreateLockDirectory {
+        service: &'static str,
+        directory: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// The lock owner's PID could not be recorded.
+    #[error("cannot write service start lock: {cause}")]
+    WriteLockOwner {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// A PID file left by a service that is no longer running could not be removed.
+    #[error("failed to remove stale PID file: {cause}")]
+    RemoveStalePidFile {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// `uv`, which runs every managed service, is not on `PATH`.
+    #[error("{cause}")]
+    MissingUv {
+        #[source]
+        cause: ChildError,
+    },
+    /// The service log could not be opened for appending.
+    #[error("failed to open service log {}: {cause}", .path.display())]
+    OpenLog {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// The service log descriptor could not be duplicated for standard error.
+    #[error("failed to open service log: {cause}")]
+    DuplicateLog {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// The PID file the child publishes its PID into could not be created.
+    #[error("failed to write PID file: {cause}")]
+    CreatePidFile {
+        path: PathBuf,
+        #[source]
+        cause: io::Error,
+    },
+    /// The child could not be started, or failed before `exec`, including PID publication.
+    #[error("failed to start '{service}'. The process exited immediately.")]
+    Spawn {
+        service: &'static str,
+        #[source]
+        cause: ChildError,
+    },
+    /// A background service exited within its first 200 ms.
+    #[error("failed to start '{service}'. The process exited immediately.")]
+    ExitedImmediately {
+        service: &'static str,
+        status: ExitStatus,
+    },
+    /// Whether a background service had already exited could not be determined.
+    #[error("failed to check '{service}': {cause}")]
+    CheckExit {
+        service: &'static str,
+        #[source]
+        cause: io::Error,
+    },
+    /// Waiting for a foreground service to exit failed.
+    #[error("failed to wait for '{service}': {cause}")]
+    Wait {
+        service: &'static str,
+        #[source]
+        cause: io::Error,
+    },
+    /// Writing or flushing start progress failed.
+    #[error("{cause}")]
+    Progress {
+        #[source]
+        cause: ProgressError,
+    },
+}
+
+/// ` (PID <owner>)` when the holder of a start lock is known, otherwise nothing.
+fn owner_suffix(owner: &Option<u32>) -> String {
+    owner.map(|pid| format!(" (PID {pid})")).unwrap_or_default()
 }
 
 /// Serializes startup using a kernel lock that is released even after SIGKILL.
@@ -133,40 +270,47 @@ struct StartLock {
 }
 
 impl StartLock {
-    fn acquire(root: &Path, service: &str) -> Result<Self, String> {
+    fn acquire(root: &Path, service: &'static str) -> Result<Self, StartError> {
         let pids = root.join("pids");
-        fs::create_dir_all(&pids)
-            .map_err(|error| format!("cannot create service PID directory: {error}"))?;
+        fs::create_dir_all(&pids).map_err(|cause| StartError::CreatePidDirectory {
+            path: pids.clone(),
+            cause,
+        })?;
         let directory = pids.join(format!(".{service}.start.lock"));
-        let guard = open_guard(&pids.join(format!(".{service}.start.guard")))
-            .map_err(|error| format!("cannot open service start lock: {error}"))?;
+        let guard_path = pids.join(format!(".{service}.start.guard"));
+        let guard = open_guard(&guard_path).map_err(|cause| StartError::OpenStartGuard {
+            path: guard_path.clone(),
+            cause,
+        })?;
 
         // SAFETY: guard owns a valid descriptor. LOCK_NB prevents waiting indefinitely.
         if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::WouldBlock {
-                let owner = running_pid(&directory.join("pid"))
-                    .map(|pid| format!(" (PID {pid})"))
-                    .unwrap_or_default();
-                return Err(format!(
-                    "cannot start '{service}'. Another start operation is already in progress{owner}."
-                ));
+            let cause = io::Error::last_os_error();
+            if cause.kind() == io::ErrorKind::WouldBlock {
+                return Err(StartError::Busy {
+                    service,
+                    owner: running_pid(&directory.join("pid")),
+                });
             }
-            return Err(format!("cannot acquire service start lock: {error}"));
+            return Err(StartError::LockStartGuard {
+                path: guard_path,
+                cause,
+            });
         }
 
         // The flock alone excludes other callers, so any directory already here was left by a
         // caller that died without cleanup, or by the Bash CLI. Its PID is stale even when it
         // names a live process: the number may have been reused.
-        fs::create_dir_all(&directory).map_err(|_| {
-            format!(
-                "cannot start '{service}'. Could not acquire start lock: {}",
-                directory.display()
-            )
+        fs::create_dir_all(&directory).map_err(|cause| StartError::CreateLockDirectory {
+            service,
+            directory: directory.clone(),
+            cause,
         })?;
-        if let Err(error) = fs::write(directory.join("pid"), format!("{}\n", std::process::id())) {
+        let owner = directory.join("pid");
+        if let Err(cause) = fs::write(&owner, format!("{}\n", std::process::id())) {
+            // Best-effort cleanup: the failed write is what gets reported.
             let _ = fs::remove_dir(&directory);
-            return Err(format!("cannot write service start lock: {error}"));
+            return Err(StartError::WriteLockOwner { path: owner, cause });
         }
         Ok(Self {
             directory,
@@ -194,157 +338,233 @@ fn open_guard(path: &Path) -> io::Result<fs::File> {
 
 impl Drop for StartLock {
     fn drop(&mut self) {
+        // Best-effort cleanup: the directory only names the owner, and the guard's flock is
+        // released when its descriptor closes regardless.
         let _ = fs::remove_file(self.directory.join("pid"));
         let _ = fs::remove_dir(&self.directory);
     }
 }
 
-/// Starts one process-backed service and writes compatibility progress to `out`.
-pub(crate) fn start_process<W: Write, F>(
+/// What [`prepare_start`] found under the start lock.
+pub(crate) enum StartPreparation {
+    /// The service already runs as `pid`; the start lock has been released.
+    AlreadyRunning { pid: u32 },
+    /// The service can be spawned; the start lock is held until the spawn finishes.
+    Ready(PendingStart),
+}
+
+/// A service start that holds the start lock and has passed every shared check.
+///
+/// Dropping it without spawning releases the lock, so a domain that cannot build its command
+/// simply returns its error.
+pub(crate) struct PendingStart {
+    root: PathBuf,
+    service: &'static str,
+    pid_file: PathBuf,
+    lock: StartLock,
+}
+
+/// How a spawned service finished starting.
+pub(crate) enum StartOutcome {
+    /// A background service survived its immediate-exit check and keeps running.
+    Running,
+    /// A foreground service ran to completion.
+    Exited { exit_code: i32 },
+}
+
+impl StartOutcome {
+    /// The status the command exits with: the foreground service's own, otherwise success.
+    pub(crate) fn exit_code(&self) -> i32 {
+        match self {
+            StartOutcome::Running => 0,
+            StartOutcome::Exited { exit_code } => *exit_code,
+        }
+    }
+}
+
+/// Takes the start lock of `service` and runs the checks every domain shares, in a fixed order.
+///
+/// The order is: start lock, live PID, stale PID file removal, `uv` on `PATH`. A domain builds its
+/// command only from [`StartPreparation::Ready`], so the first error reported never depends on
+/// the domain. `service` is the name from the domain's inventory, never raw argv.
+pub(crate) fn prepare_start(
     root: &Path,
-    service: &str,
-    make_command: F,
-    foreground: bool,
-    background_output: BackgroundOutput,
-    manager_style: bool,
-    out: &mut W,
-) -> Result<i32, String>
-where
-    F: FnOnce() -> Result<ServiceCommand, String>,
-{
-    let mut progress = Reporter::new(out);
+    service: &'static str,
+) -> Result<StartPreparation, StartError> {
+    prepare_start_with(root, service, || ensure_command("uv"))
+}
+
+/// [`prepare_start`] with the `uv` lookup injected, so tests do not depend on the real `PATH`.
+fn prepare_start_with(
+    root: &Path,
+    service: &'static str,
+    require_uv: impl FnOnce() -> Result<(), ChildError>,
+) -> Result<StartPreparation, StartError> {
     let lock = StartLock::acquire(root, service)?;
     let pid_file = root.join("pids").join(format!("{service}.pid"));
     if let Some(pid) = running_pid(&pid_file) {
-        progress
-            .line(format!(
-                "{service} is already running (PID {pid}); skipping."
-            ))
-            .map_err(error::legacy)?;
-        return Ok(0);
+        // The lock is released before the caller writes the "already running" line. This cannot
+        // start the service twice: a contender that takes the lock meanwhile finds the same live
+        // PID and skips as well, and one that finds the service gone starts it correctly.
+        drop(lock);
+        return Ok(StartPreparation::AlreadyRunning { pid });
     }
     if pid_file.is_file() {
-        fs::remove_file(&pid_file)
-            .map_err(|error| format!("failed to remove stale PID file: {error}"))?;
+        fs::remove_file(&pid_file).map_err(|cause| StartError::RemoveStalePidFile {
+            path: pid_file.clone(),
+            cause,
+        })?;
     }
-
-    ensure_command("uv").map_err(error::legacy)?;
-    let command = make_command()?;
-    let mut child_command = Command::new(command.program);
-    child_command.args(&command.args).current_dir(root);
-    if command.config_env {
-        child_command.envs(load_env_exports(&root.join("config/.env")));
-    }
-    // Removed after `.env` is applied: services must run in the project environment `uv`
-    // selects, even when `.env` names another one.
-    child_command.env_remove("VIRTUAL_ENV");
-    for (key, value) in command.environment {
-        child_command.env(key, value);
-    }
-
-    if foreground {
-        child_command
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-    } else {
-        child_command.stdin(Stdio::null());
-        match background_output {
-            BackgroundOutput::Null => {
-                child_command.stdout(Stdio::null()).stderr(Stdio::null());
-            }
-            BackgroundOutput::Log(path) => {
-                let log = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(|error| {
-                        format!("failed to open service log {}: {error}", path.display())
-                    })?;
-                let stderr = log
-                    .try_clone()
-                    .map_err(|error| format!("failed to open service log: {error}"))?;
-                child_command
-                    .stdout(Stdio::from(log))
-                    .stderr(Stdio::from(stderr));
-            }
-        }
-        // Match the legacy subshell's `trap '' HUP` before it execs the service.
-        // SAFETY: this callback only invokes the async-signal-safe `signal` function.
-        unsafe {
-            child_command.pre_exec(|| {
-                libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = spawn_with_pid(child_command, &pid_file, service, &mut progress)?;
-    let pid = child.id();
-
-    if foreground {
-        drop(lock);
-        progress
-            .line(format!("Started {service} in foreground (PID {pid})"))
-            .map_err(error::legacy)?;
-        let status = child
-            .wait()
-            .map_err(|error| format!("failed to wait for '{service}': {error}"))?;
-        remove_matching_pid_file(&pid_file, pid);
-        return Ok(exit_code(status));
-    }
-
-    thread::sleep(Duration::from_millis(200));
-    if child
-        .try_wait()
-        .map_err(|error| format!("failed to check '{service}': {error}"))?
-        .is_some()
-    {
-        let _ = fs::remove_file(&pid_file);
-        let message = if manager_style {
-            "failed to start manager. The process exited immediately.".to_owned()
-        } else {
-            format!("failed to start '{service}'. The process exited immediately.")
-        };
-        return Err(message);
-    }
-    progress
-        .line(format!("Started {service} (PID {pid})"))
-        .map_err(error::legacy)?;
-    drop(lock);
-    Ok(0)
+    require_uv().map_err(|cause| StartError::MissingUv { cause })?;
+    Ok(StartPreparation::Ready(PendingStart {
+        root: root.to_owned(),
+        service,
+        pid_file,
+        lock,
+    }))
 }
 
-/// Spawns the service under the caller's start lock.
-///
-/// A foreground child inherits stdout, so flush pending progress to preserve
-/// output order. If the flush fails, return before creating the PID file or
-/// spawning the child.
-fn spawn_with_pid<W: Write>(
-    mut command: Command,
-    pid_file: &Path,
-    service: &str,
-    progress: &mut Reporter<'_, W>,
-) -> Result<Child, String> {
-    progress.flush().map_err(error::legacy)?;
-    let pid_record =
-        fs::File::create(pid_file).map_err(|error| format!("failed to write PID file: {error}"))?;
-    let pid_descriptor = pid_record.as_raw_fd();
-    // Publish the child's PID before executing the service. If this CLI is killed after fork,
-    // the child still records its PID, and its inherited guard descriptor excludes other starts
-    // until exec. Rust opens these descriptors with close-on-exec, so the running service never
-    // retains the startup lock. There is no parent-only spawn-to-PID-write recovery gap.
-    // SAFETY: the callback only uses stack data and async-signal-safe getpid/write calls.
-    // pid_record remains open through spawn; no allocation or Rust locks occur in the child.
-    unsafe {
-        command.pre_exec(move || publish_pid(pid_descriptor));
+impl PendingStart {
+    /// Spawns `command` from the environment root and writes the "Started" progress line to `out`.
+    ///
+    /// A foreground child inherits stdout, so flush pending progress to preserve output order.
+    /// If the flush fails, return before creating the PID file or spawning the child.
+    /// The child publishes its own PID before `exec`. A background child never holds the standard
+    /// streams, and its start lock is released after the progress line. Foreground startup releases
+    /// the lock before the line and the wait.
+    pub(crate) fn spawn<W: Write>(
+        self,
+        command: ServiceCommand,
+        mode: StartMode,
+        out: &mut W,
+    ) -> Result<StartOutcome, StartError> {
+        let Self {
+            root,
+            service,
+            pid_file,
+            lock,
+        } = self;
+        let program = command.program;
+        let mut child_command = Command::new(program);
+        child_command.args(&command.args).current_dir(&root);
+        if command.config_env {
+            child_command.envs(load_env_exports(&root.join("config/.env")));
+        }
+        // Removed after `.env` is applied: services must run in the project environment `uv`
+        // selects, even when `.env` names another one.
+        child_command.env_remove("VIRTUAL_ENV");
+        for (key, value) in command.environment {
+            child_command.env(key, value);
+        }
+
+        let foreground = match mode {
+            StartMode::Foreground => {
+                child_command
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                true
+            }
+            StartMode::Background(output) => {
+                child_command.stdin(Stdio::null());
+                match output {
+                    BackgroundOutput::Null => {
+                        child_command.stdout(Stdio::null()).stderr(Stdio::null());
+                    }
+                    BackgroundOutput::Log(path) => {
+                        let log = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .map_err(|cause| StartError::OpenLog {
+                                path: path.clone(),
+                                cause,
+                            })?;
+                        let stderr = log
+                            .try_clone()
+                            .map_err(|cause| StartError::DuplicateLog { path, cause })?;
+                        child_command
+                            .stdout(Stdio::from(log))
+                            .stderr(Stdio::from(stderr));
+                    }
+                }
+                // Match the legacy subshell's `trap '' HUP` before it execs the service.
+                // SAFETY: this callback only invokes the async-signal-safe `signal` function.
+                unsafe {
+                    child_command.pre_exec(|| {
+                        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                        Ok(())
+                    });
+                }
+                false
+            }
+        };
+
+        let mut progress = Reporter::new(out);
+        progress
+            .flush()
+            .map_err(|cause| StartError::Progress { cause })?;
+        let pid_record =
+            fs::File::create(&pid_file).map_err(|cause| StartError::CreatePidFile {
+                path: pid_file.clone(),
+                cause,
+            })?;
+        let pid_descriptor = pid_record.as_raw_fd();
+        // Publish the child's PID before executing the service. If this CLI is killed after fork,
+        // the child still records its PID, and its inherited guard descriptor excludes other
+        // starts until exec. Rust opens these descriptors with close-on-exec, so the running
+        // service never retains the startup lock. There is no parent-only spawn-to-PID-write
+        // recovery gap.
+        // SAFETY: the callback only uses stack data and async-signal-safe getpid/write calls.
+        // pid_record remains open through spawn; no allocation or Rust locks occur in the child.
+        unsafe {
+            child_command.pre_exec(move || publish_pid(pid_descriptor));
+        }
+        let spawned = child_command.spawn();
+        drop(pid_record);
+        let mut child = spawned.map_err(|cause| {
+            // Best-effort cleanup: the spawn failure is what gets reported.
+            let _ = fs::remove_file(&pid_file);
+            StartError::Spawn {
+                service,
+                cause: ChildError::Spawn {
+                    name: service,
+                    program: program.into(),
+                    cause,
+                },
+            }
+        })?;
+        let pid = child.id();
+
+        if foreground {
+            drop(lock);
+            progress
+                .line(format_args!("Started {service} in foreground (PID {pid})"))
+                .map_err(|cause| StartError::Progress { cause })?;
+            let status = child
+                .wait()
+                .map_err(|cause| StartError::Wait { service, cause })?;
+            remove_matching_pid_file(&pid_file, pid);
+            return Ok(StartOutcome::Exited {
+                exit_code: exit_code(status),
+            });
+        }
+
+        thread::sleep(Duration::from_millis(200));
+        let exited = child
+            .try_wait()
+            .map_err(|cause| StartError::CheckExit { service, cause })?;
+        if let Some(status) = exited {
+            // Best-effort cleanup: the immediate exit is what gets reported.
+            let _ = fs::remove_file(&pid_file);
+            return Err(StartError::ExitedImmediately { service, status });
+        }
+        progress
+            .line(format_args!("Started {service} (PID {pid})"))
+            .map_err(|cause| StartError::Progress { cause })?;
+        drop(lock);
+        Ok(StartOutcome::Running)
     }
-    let spawned = command.spawn();
-    drop(pid_record);
-    spawned.map_err(|_| {
-        let _ = fs::remove_file(pid_file);
-        format!("failed to start '{service}'. The process exited immediately.")
-    })
 }
 
 /// Writes a decimal PID without allocation; called between fork and exec.
@@ -510,47 +730,9 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Reporter, StartLock, load_env_exports, running_pid, spawn_with_pid};
-    use std::fs;
-    use std::io::{self, Write};
+    use super::*;
+    use std::error::Error as _;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
-
-    struct RejectingFlush;
-
-    impl Write for RejectingFlush {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::ErrorKind::BrokenPipe.into())
-        }
-    }
-
-    #[test]
-    fn a_failed_progress_flush_prevents_pid_creation_and_spawn() {
-        let directory = tempfile::tempdir().expect("create startup fixture");
-        let pid_file = directory.path().join("core.pid");
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", ": > child-started"])
-            .current_dir(directory.path());
-
-        let error = spawn_with_pid(
-            command,
-            &pid_file,
-            "core",
-            &mut Reporter::new(&mut RejectingFlush),
-        )
-        .map(|mut child| child.wait().expect("reap unexpected child"))
-        .expect_err("progress flush must stop startup");
-
-        let cause = io::Error::from(io::ErrorKind::BrokenPipe);
-        assert_eq!(error, format!("failed to write progress: {cause}"));
-        assert!(!pid_file.exists());
-        assert!(!directory.path().join("child-started").exists());
-    }
 
     #[test]
     fn pid_cleanup_tolerates_absence_but_preserves_other_errors() {
@@ -573,7 +755,13 @@ mod tests {
         fs::remove_file(first.directory.join("pid")).expect("remove diagnostic PID");
 
         let contender = StartLock::acquire(directory.path(), "manager");
-        assert!(matches!(contender, Err(message) if message.contains("already in progress")));
+        assert!(matches!(
+            contender,
+            Err(StartError::Busy {
+                service: "manager",
+                owner: None
+            })
+        ));
 
         drop(first);
         let retry = StartLock::acquire(directory.path(), "manager");
@@ -604,7 +792,7 @@ mod tests {
             lock.err()
         );
         let contender = StartLock::acquire(directory.path(), "manager");
-        assert!(matches!(contender, Err(message) if message.contains("already in progress")));
+        assert!(matches!(contender, Err(StartError::Busy { .. })));
     }
 
     #[test]
@@ -646,5 +834,388 @@ mod tests {
         fs::write(&path, "0\n").expect("write PID fixture");
 
         assert_eq!(running_pid(&path), None);
+    }
+
+    const SERVICE: &str = "core";
+
+    fn uv_found() -> Result<(), ChildError> {
+        Ok(())
+    }
+
+    fn uv_missing() -> Result<(), ChildError> {
+        Err(ChildError::NotFound { program: "uv" })
+    }
+
+    fn pid_file(root: &Path) -> PathBuf {
+        root.join("pids").join(format!("{SERVICE}.pid"))
+    }
+
+    fn write_pid(root: &Path, contents: &str) {
+        fs::create_dir_all(root.join("pids")).expect("create PID directory");
+        fs::write(pid_file(root), contents).expect("write PID fixture");
+    }
+
+    fn ready(root: &Path) -> PendingStart {
+        match prepare_start_with(root, SERVICE, uv_found) {
+            Ok(StartPreparation::Ready(pending)) => pending,
+            Ok(StartPreparation::AlreadyRunning { pid }) => panic!("already running as {pid}"),
+            Err(error) => panic!("preparation failed: {error}"),
+        }
+    }
+
+    fn shell(script: &str) -> ServiceCommand {
+        ServiceCommand {
+            program: "sh",
+            args: vec!["-c".into(), script.into()],
+            environment: Vec::new(),
+            config_env: false,
+        }
+    }
+
+    fn lock_is_free(root: &Path) -> bool {
+        StartLock::acquire(root, SERVICE).is_ok()
+    }
+
+    /// A sink whose written bytes become visible only when flushed.
+    #[derive(Default)]
+    struct BufferedSink {
+        pending: Vec<u8>,
+        visible: Vec<u8>,
+    }
+
+    impl Write for BufferedSink {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.pending.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.visible.append(&mut self.pending);
+            Ok(())
+        }
+    }
+
+    /// A sink that accepts flushes but rejects every write.
+    struct RejectingSink;
+
+    impl Write for RejectingSink {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Rejects a flush before the first write. If startup skips that flush, the progress line
+    /// after spawning can still be written and startup will wait for the foreground child.
+    #[derive(Default)]
+    struct RejectingInitialFlush {
+        wrote_progress: bool,
+    }
+
+    impl Write for RejectingInitialFlush {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.wrote_progress = true;
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.wrote_progress {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+    }
+
+    #[test]
+    fn a_busy_lock_names_its_live_owner_with_todays_text() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create lock fixture");
+        let _held = StartLock::acquire(directory.path(), SERVICE).expect("acquire start lock");
+
+        let result = prepare_start_with(directory.path(), SERVICE, uv_found);
+
+        let owner = std::process::id();
+        let Err(error) = result else {
+            panic!("a held lock must refuse the start");
+        };
+        assert!(matches!(
+            error,
+            StartError::Busy { service: SERVICE, owner: Some(pid) } if pid == owner
+        ));
+        assert!(error.source().is_none());
+        assert_eq!(
+            error::legacy(error::Error::Start(error)),
+            format!(
+                "cannot start 'core'. Another start operation is already in progress (PID {owner})."
+            )
+        );
+    }
+
+    #[test]
+    fn a_live_service_is_already_running_and_its_lock_is_released() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let pid = std::process::id();
+        write_pid(directory.path(), &format!("{pid}\n"));
+
+        // `uv` is missing, but an already running service is reported before `uv` is checked.
+        let result = prepare_start_with(directory.path(), SERVICE, uv_missing);
+
+        assert!(matches!(
+            result,
+            Ok(StartPreparation::AlreadyRunning { pid: found }) if found == pid
+        ));
+        assert!(lock_is_free(directory.path()));
+        assert!(pid_file(directory.path()).is_file());
+    }
+
+    #[test]
+    fn a_stale_pid_file_is_removed_before_uv_is_checked() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        // Above any kernel's pid_max, so it never names a live process.
+        write_pid(directory.path(), "999999999\n");
+
+        let result = prepare_start_with(directory.path(), SERVICE, uv_missing);
+
+        let Err(error) = result else {
+            panic!("a missing uv must refuse the start");
+        };
+        assert!(matches!(
+            error,
+            StartError::MissingUv {
+                cause: ChildError::NotFound { program: "uv" }
+            }
+        ));
+        let cause = error.source().expect("cause is exposed through source()");
+        assert!(matches!(
+            cause.downcast_ref::<ChildError>(),
+            Some(ChildError::NotFound { program: "uv" })
+        ));
+        assert_eq!(
+            error.to_string(),
+            "'uv' is required but was not found on PATH."
+        );
+        assert!(!pid_file(directory.path()).exists());
+        assert!(lock_is_free(directory.path()));
+    }
+
+    #[test]
+    fn a_ready_start_holds_the_lock_until_it_is_dropped() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+
+        let pending = ready(directory.path());
+
+        assert!(matches!(
+            StartLock::acquire(directory.path(), SERVICE),
+            Err(StartError::Busy { .. })
+        ));
+        drop(pending);
+        assert!(lock_is_free(directory.path()));
+        assert!(
+            directory
+                .path()
+                .join(format!("pids/.{SERVICE}.start.guard"))
+                .is_file(),
+            "the guard file is never deleted"
+        );
+    }
+
+    #[test]
+    fn a_stale_pid_file_that_cannot_be_removed_is_reported() {
+        let _serial = crate::process::serial_test();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Permission bits do not restrict root, so this case cannot be modeled here.
+            return;
+        }
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        write_pid(directory.path(), "not a PID\n");
+        // Create the lock files first, then forbid removing entries from `pids`.
+        drop(StartLock::acquire(directory.path(), SERVICE).expect("acquire start lock"));
+        fs::create_dir(directory.path().join(format!("pids/.{SERVICE}.start.lock")))
+            .expect("create lock directory");
+        let pids = directory.path().join("pids");
+        fs::set_permissions(&pids, fs::Permissions::from_mode(0o555)).expect("lock PID directory");
+
+        let result = prepare_start_with(directory.path(), SERVICE, uv_found);
+
+        fs::set_permissions(&pids, fs::Permissions::from_mode(0o755)).expect("unlock directory");
+        let Err(error) = result else {
+            panic!("an unremovable stale PID file must refuse the start");
+        };
+        assert!(
+            matches!(&error, StartError::RemoveStalePidFile { path, .. } if *path == pid_file(directory.path()))
+        );
+        assert_eq!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn an_immediate_exit_is_reported_after_flushing_and_cleans_up() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let pending = ready(directory.path());
+        let mut out = BufferedSink::default();
+        out.write_all(b"pending progress").expect("buffer progress");
+
+        let result = pending.spawn(
+            shell("exit 3"),
+            StartMode::Background(BackgroundOutput::Null),
+            &mut out,
+        );
+
+        let Err(error) = result else {
+            panic!("an immediate exit must fail the start");
+        };
+        assert!(matches!(
+            &error,
+            StartError::ExitedImmediately { service: SERVICE, status } if status.code() == Some(3)
+        ));
+        assert_eq!(
+            error.to_string(),
+            "failed to start 'core'. The process exited immediately."
+        );
+        // Flushed before the child could inherit the streams; nothing is written after it.
+        assert_eq!(out.visible, b"pending progress");
+        assert!(out.pending.is_empty());
+        assert!(!pid_file(directory.path()).exists());
+        assert!(lock_is_free(directory.path()));
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_spawned_keeps_its_cause() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let pending = ready(directory.path());
+        let command = ServiceCommand {
+            program: "oqtopus-test-program-that-does-not-exist",
+            args: Vec::new(),
+            environment: Vec::new(),
+            config_env: false,
+        };
+
+        let result = pending.spawn(command, StartMode::Foreground, &mut Vec::new());
+
+        let Err(error) = result else {
+            panic!("a missing program must fail the start");
+        };
+        assert!(matches!(
+            &error,
+            StartError::Spawn {
+                service: SERVICE,
+                cause: ChildError::Spawn { program, .. },
+            } if program == "oqtopus-test-program-that-does-not-exist"
+        ));
+        let child = error.source().expect("cause is exposed through source()");
+        assert_eq!(
+            child
+                .source()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .map(io::Error::kind),
+            Some(io::ErrorKind::NotFound)
+        );
+        assert!(!pid_file(directory.path()).exists());
+        assert!(lock_is_free(directory.path()));
+    }
+
+    #[test]
+    fn a_foreground_service_publishes_its_pid_and_returns_its_status() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let pending = ready(directory.path());
+        let mut out = Vec::new();
+
+        let outcome = pending
+            .spawn(
+                shell("cat pids/core.pid > published; exit 7"),
+                StartMode::Foreground,
+                &mut out,
+            )
+            .expect("a foreground service runs to completion");
+
+        assert!(matches!(outcome, StartOutcome::Exited { exit_code: 7 }));
+        assert_eq!(outcome.exit_code(), 7);
+        let published =
+            fs::read_to_string(directory.path().join("published")).expect("read published PID");
+        assert_eq!(
+            String::from_utf8(out).expect("UTF-8 progress"),
+            format!(
+                "Started core in foreground (PID {})\n",
+                published.trim_end()
+            )
+        );
+        assert!(!pid_file(directory.path()).exists());
+    }
+
+    #[test]
+    fn a_failed_progress_flush_prevents_pid_creation_and_spawn() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let root = directory.path();
+        let pending = ready(root);
+
+        let result = pending.spawn(
+            shell(": > child-started"),
+            StartMode::Foreground,
+            &mut RejectingInitialFlush::default(),
+        );
+
+        assert!(!pid_file(root).exists());
+        assert!(!root.join("child-started").exists());
+        assert!(lock_is_free(root));
+        let Err(error) = result else {
+            panic!("progress flush must stop startup");
+        };
+        assert!(matches!(error, StartError::Progress { .. }));
+        let cause = io::Error::from(io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            error.to_string(),
+            format!("failed to write progress: {cause}")
+        );
+    }
+
+    #[test]
+    fn a_progress_failure_keeps_its_cause() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let pending = ready(directory.path());
+
+        let result = pending.spawn(shell("exit 0"), StartMode::Foreground, &mut RejectingSink);
+
+        let Err(error) = result else {
+            panic!("a rejected progress line must fail the start");
+        };
+        assert!(matches!(error, StartError::Progress { .. }));
+        let cause = error.source().expect("cause is exposed through source()");
+        assert!(cause.downcast_ref::<ProgressError>().is_some());
+    }
+
+    #[test]
+    fn an_unopenable_log_fails_before_anything_is_spawned() {
+        let _serial = crate::process::serial_test();
+        let directory = tempfile::tempdir().expect("create PID fixture");
+        let pending = ready(directory.path());
+        let log = directory.path().join("missing/service.log");
+
+        let result = pending.spawn(
+            shell("exit 0"),
+            StartMode::Background(BackgroundOutput::Log(log.clone())),
+            &mut Vec::new(),
+        );
+
+        assert!(matches!(&result, Err(StartError::OpenLog { path, .. }) if *path == log));
+        assert!(!pid_file(directory.path()).exists());
+        assert!(lock_is_free(directory.path()));
     }
 }

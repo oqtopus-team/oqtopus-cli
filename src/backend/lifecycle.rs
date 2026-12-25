@@ -4,12 +4,14 @@ use std::io::Write;
 
 use crate::args::{is_help, single_target};
 use crate::environment::{Environment, validate_environment};
-use crate::error::Error;
-use crate::lifecycle::{LifecycleKind, LifecycleOutcome, result_code, success, usage};
+use crate::error::{self, Error};
+use crate::lifecycle::{
+    LifecycleKind, LifecycleOutcome, result_code, success, usage, write_already_running,
+};
 use crate::metadata::metadata_get;
 use crate::service::{
-    BackgroundOutput, ServiceCommand, StopStyle, ensure_project_environment, start_process,
-    stop_process,
+    BackgroundOutput, ServiceCommand, StartError, StartMode, StartPreparation, StopStyle,
+    ensure_project_environment, prepare_start, stop_process,
 };
 use crate::text::write_error;
 
@@ -108,21 +110,54 @@ fn restart_backend_service<W: Write>(
     Ok(success())
 }
 
+/// Starting a backend service failed in a way backend words itself.
+#[derive(Debug, thiserror::Error)]
+enum BackendStartError {
+    #[error("failed to start '{service}'. The process exited immediately.")]
+    ExitedImmediately {
+        service: &'static str,
+        #[source]
+        cause: StartError,
+    },
+}
+
+/// Words a shared start failure of `service` for backend.
+fn start_failure(service: &'static str, error: StartError) -> String {
+    match error {
+        error @ StartError::ExitedImmediately { .. } => BackendStartError::ExitedImmediately {
+            service,
+            cause: error,
+        }
+        .to_string(),
+        error => error::legacy(Error::Start(error)),
+    }
+}
+
 fn start_backend_service<W: Write>(
     environment: &Environment,
     service: BackendService,
     foreground: bool,
     out: &mut W,
 ) -> Result<i32, String> {
-    start_process(
-        &environment.root,
-        service.name(),
-        || backend_command(environment, service),
-        foreground,
-        BackgroundOutput::Null,
-        false,
-        out,
-    )
+    let name = service.name();
+    let pending =
+        match prepare_start(&environment.root, name).map_err(|error| start_failure(name, error))? {
+            StartPreparation::AlreadyRunning { pid } => {
+                write_already_running(out, name, pid).map_err(error::legacy)?;
+                return Ok(0);
+            }
+            StartPreparation::Ready(pending) => pending,
+        };
+    let command = backend_command(environment, service)?;
+    let mode = if foreground {
+        StartMode::Foreground
+    } else {
+        StartMode::Background(BackgroundOutput::Null)
+    };
+    let outcome = pending
+        .spawn(command, mode, out)
+        .map_err(|error| start_failure(name, error))?;
+    Ok(outcome.exit_code())
 }
 
 fn backend_command(
@@ -201,4 +236,53 @@ fn stop_all<W: Write, E: Write>(environment: &Environment, out: &mut W, err: &mu
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use super::*;
+
+    fn exited_immediately(service: &'static str) -> StartError {
+        StartError::ExitedImmediately {
+            service,
+            status: ExitStatus::from_raw(7 << 8),
+        }
+    }
+
+    #[test]
+    fn an_immediate_exit_is_worded_by_backend_and_keeps_its_cause() {
+        let error = BackendStartError::ExitedImmediately {
+            service: "core",
+            cause: exited_immediately("core"),
+        };
+
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<StartError>()),
+            Some(StartError::ExitedImmediately {
+                service: "core",
+                ..
+            })
+        ));
+        assert_eq!(
+            start_failure("core", exited_immediately("core")),
+            "failed to start 'core'. The process exited immediately."
+        );
+    }
+
+    #[test]
+    fn other_start_failures_pass_through_unchanged() {
+        let busy = StartError::Busy {
+            service: "core",
+            owner: None,
+        };
+        let expected = busy.to_string();
+
+        assert_eq!(start_failure("core", busy), expected);
+    }
 }
