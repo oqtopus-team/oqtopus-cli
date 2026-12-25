@@ -9,9 +9,12 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
+
+use crate::error;
+use crate::progress::Reporter;
 
 /// Observed process state for one managed service.
 pub(crate) struct ServiceStatus {
@@ -210,13 +213,15 @@ pub(crate) fn start_process<W: Write, F>(
 where
     F: FnOnce() -> Result<ServiceCommand, String>,
 {
+    let mut progress = Reporter::new(out);
     let lock = StartLock::acquire(root, service)?;
     let pid_file = root.join("pids").join(format!("{service}.pid"));
     if let Some(pid) = running_pid(&pid_file) {
-        line(
-            out,
-            format!("{service} is already running (PID {pid}); skipping."),
-        )?;
+        progress
+            .line(format!(
+                "{service} is already running (PID {pid}); skipping."
+            ))
+            .map_err(error::legacy)?;
         return Ok(0);
     }
     if pid_file.is_file() {
@@ -275,31 +280,14 @@ where
         }
     }
 
-    out.flush()
-        .map_err(|error| format!("failed to write progress: {error}"))?;
-    let pid_record = fs::File::create(&pid_file)
-        .map_err(|error| format!("failed to write PID file: {error}"))?;
-    let pid_descriptor = pid_record.as_raw_fd();
-    // Publish the child's PID before executing the service. If this CLI is killed after fork,
-    // the child still records its PID, and its inherited guard descriptor excludes other starts
-    // until exec. Rust opens these descriptors with close-on-exec, so the running service never
-    // retains the startup lock. There is no parent-only spawn-to-PID-write recovery gap.
-    // SAFETY: the callback only uses stack data and async-signal-safe getpid/write calls.
-    // pid_record remains open through spawn; no allocation or Rust locks occur in the child.
-    unsafe {
-        child_command.pre_exec(move || publish_pid(pid_descriptor));
-    }
-    let spawned = child_command.spawn();
-    drop(pid_record);
-    let mut child = spawned.map_err(|_| {
-        let _ = fs::remove_file(&pid_file);
-        format!("failed to start '{service}'. The process exited immediately.")
-    })?;
+    let mut child = spawn_with_pid(child_command, &pid_file, service, &mut progress)?;
     let pid = child.id();
 
     if foreground {
         drop(lock);
-        line(out, format!("Started {service} in foreground (PID {pid})"))?;
+        progress
+            .line(format!("Started {service} in foreground (PID {pid})"))
+            .map_err(error::legacy)?;
         let status = child
             .wait()
             .map_err(|error| format!("failed to wait for '{service}': {error}"))?;
@@ -321,9 +309,43 @@ where
         };
         return Err(message);
     }
-    line(out, format!("Started {service} (PID {pid})"))?;
+    progress
+        .line(format!("Started {service} (PID {pid})"))
+        .map_err(error::legacy)?;
     drop(lock);
     Ok(0)
+}
+
+/// Spawns the service under the caller's start lock.
+///
+/// A foreground child inherits stdout, so flush pending progress to preserve
+/// output order. If the flush fails, return before creating the PID file or
+/// spawning the child.
+fn spawn_with_pid<W: Write>(
+    mut command: Command,
+    pid_file: &Path,
+    service: &str,
+    progress: &mut Reporter<'_, W>,
+) -> Result<Child, String> {
+    progress.flush().map_err(error::legacy)?;
+    let pid_record =
+        fs::File::create(pid_file).map_err(|error| format!("failed to write PID file: {error}"))?;
+    let pid_descriptor = pid_record.as_raw_fd();
+    // Publish the child's PID before executing the service. If this CLI is killed after fork,
+    // the child still records its PID, and its inherited guard descriptor excludes other starts
+    // until exec. Rust opens these descriptors with close-on-exec, so the running service never
+    // retains the startup lock. There is no parent-only spawn-to-PID-write recovery gap.
+    // SAFETY: the callback only uses stack data and async-signal-safe getpid/write calls.
+    // pid_record remains open through spawn; no allocation or Rust locks occur in the child.
+    unsafe {
+        command.pre_exec(move || publish_pid(pid_descriptor));
+    }
+    let spawned = command.spawn();
+    drop(pid_record);
+    spawned.map_err(|_| {
+        let _ = fs::remove_file(pid_file);
+        format!("failed to start '{service}'. The process exited immediately.")
+    })
 }
 
 /// Writes a decimal PID without allocation; called between fork and exec.
@@ -390,7 +412,7 @@ pub(crate) fn stop_process<W: Write>(
             StopStyle::Backend | StopStyle::Manager => format!("{service}: Stopped"),
             StopStyle::CloudLocal => format!("{service} is not running."),
         };
-        return line(out, message);
+        return Reporter::new(out).line(message).map_err(error::legacy);
     };
 
     // SAFETY: a positive PID was parsed from the service's PID file and SIGTERM is valid.
@@ -411,7 +433,7 @@ pub(crate) fn stop_process<W: Write>(
                 StopStyle::CloudLocal => format!("Stopped {service} (PID {pid})"),
                 StopStyle::Backend | StopStyle::Manager => format!("Stopped {service}"),
             };
-            return line(out, message);
+            return Reporter::new(out).line(message).map_err(error::legacy);
         }
     }
     Err(match style {
@@ -493,12 +515,6 @@ fn running_pid_text(path: &Path) -> Option<u32> {
         .ok()
 }
 
-fn line(out: &mut impl Write, message: impl std::fmt::Display) -> Result<(), String> {
-    writeln!(out, "{message}").map_err(|error| format!("failed to write progress: {error}"))?;
-    out.flush()
-        .map_err(|error| format!("failed to write progress: {error}"))
-}
-
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     status
         .code()
@@ -508,9 +524,47 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{StartLock, load_env_exports, running_pid};
+    use super::{Reporter, StartLock, load_env_exports, running_pid, spawn_with_pid};
     use std::fs;
+    use std::io::{self, Write};
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    struct RejectingFlush;
+
+    impl Write for RejectingFlush {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn a_failed_progress_flush_prevents_pid_creation_and_spawn() {
+        let directory = tempfile::tempdir().expect("create startup fixture");
+        let pid_file = directory.path().join("core.pid");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", ": > child-started"])
+            .current_dir(directory.path());
+
+        let error = spawn_with_pid(
+            command,
+            &pid_file,
+            "core",
+            &mut Reporter::new(&mut RejectingFlush),
+        )
+        .map(|mut child| child.wait().expect("reap unexpected child"))
+        .expect_err("progress flush must stop startup");
+
+        let cause = io::Error::from(io::ErrorKind::BrokenPipe);
+        assert_eq!(error, format!("failed to write progress: {cause}"));
+        assert!(!pid_file.exists());
+        assert!(!directory.path().join("child-started").exists());
+    }
 
     #[test]
     fn pid_cleanup_tolerates_absence_but_preserves_other_errors() {
