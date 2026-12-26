@@ -26,7 +26,8 @@ pub(crate) enum ExtractError {
         #[source]
         cause: io::Error,
     },
-    /// An entry path is absolute or contains `..` once the top-level directory is removed.
+    /// An entry path does not start with a plain top-level directory name, or is absolute or
+    /// contains `..` once that directory is removed.
     #[error("unsafe archive entry path '{}'", path.display())]
     UnsafeEntryPath { path: PathBuf },
     /// Two entries name the same path.
@@ -224,17 +225,29 @@ fn inspect_archive(bytes: &[u8]) -> Result<(), ExtractError> {
 
 /// Removes the single top-level directory that GitHub wraps every source archive in.
 ///
-/// The remaining path must be relative and free of `..`, so a malicious entry cannot name a
-/// destination outside the extraction directory.
+/// Leading `.` components are not a directory and are skipped first, so `./repo-sha/file` becomes
+/// `file`. The removed component must then be a plain name: an entry that starts with a root,
+/// a prefix, or `..` is rejected rather than having that component dropped. The remaining path
+/// must be relative and free of `..`, so a malicious entry cannot name a destination outside the
+/// extraction directory. An entry with nothing left, such as the top-level directory itself or
+/// `./`, yields an empty path and is skipped by the callers.
 fn stripped_path(path: &Path) -> Result<PathBuf, ExtractError> {
-    let relative = path.components().skip(1).collect::<PathBuf>();
+    let unsafe_path = || ExtractError::UnsafeEntryPath {
+        path: path.to_owned(),
+    };
+    let mut components = path
+        .components()
+        .skip_while(|component| matches!(component, PathComponent::CurDir));
+    match components.next() {
+        Some(PathComponent::Normal(_)) | None => {}
+        Some(_) => return Err(unsafe_path()),
+    }
+    let relative = components.collect::<PathBuf>();
     if relative
         .components()
         .any(|component| !matches!(component, PathComponent::Normal(_) | PathComponent::CurDir))
     {
-        return Err(ExtractError::UnsafeEntryPath {
-            path: path.to_owned(),
-        });
+        return Err(unsafe_path());
     }
     Ok(relative)
 }
@@ -360,6 +373,8 @@ mod tests {
         Directory(&'a str),
         Symlink(&'a str, Option<&'a str>),
         HardLink(&'a str, &'a str),
+        /// A pax global extended header, which GitHub puts first in every source archive.
+        PaxGlobalHeader(&'a str, &'a [u8]),
     }
 
     /// Builds a gzipped tar archive, writing each path verbatim so that unsafe paths survive.
@@ -391,6 +406,11 @@ mod tests {
                         header.set_entry_type(EntryType::Link);
                         header.set_link_name(link).expect("set link target");
                         (path, &[])
+                    }
+                    Entry::PaxGlobalHeader(path, records) => {
+                        header.set_entry_type(EntryType::XGlobalHeader);
+                        header.set_mode(0o644);
+                        (path, records)
                     }
                 };
                 let name = &mut header.as_gnu_mut().expect("GNU header").name;
@@ -578,6 +598,113 @@ mod tests {
             &error,
             ExtractError::UnsafeEntryPath { path } if path == Path::new("source/../escaped")
         ));
+    }
+
+    #[test]
+    fn strips_only_a_plain_top_level_directory() {
+        let stripped =
+            |path: &str| stripped_path(Path::new(path)).map_err(|error| error.to_string());
+        assert_eq!(stripped("repo-sha/a/b"), Ok(PathBuf::from("a/b")));
+        assert_eq!(stripped("./repo-sha/a"), Ok(PathBuf::from("a")));
+        assert_eq!(stripped("././repo-sha/a"), Ok(PathBuf::from("a")));
+        assert_eq!(stripped("repo-sha/"), Ok(PathBuf::new()));
+        assert_eq!(stripped("./"), Ok(PathBuf::new()));
+        assert_eq!(
+            stripped("/etc/passwd"),
+            Err("unsafe archive entry path '/etc/passwd'".to_owned())
+        );
+        assert_eq!(
+            stripped("../repo-sha/a"),
+            Err("unsafe archive entry path '../repo-sha/a'".to_owned())
+        );
+        assert_eq!(
+            stripped("./../a"),
+            Err("unsafe archive entry path './../a'".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_an_entry_with_an_absolute_top_level_component() {
+        let extraction = tempfile::tempdir().unwrap();
+        let bytes = archive(&[
+            Entry::File("repo-sha/inside", b"inside"),
+            Entry::File("/etc/escaped", b"outside"),
+        ]);
+
+        let error = extract_github_archive(&bytes, extraction.path()).unwrap_err();
+
+        assert!(matches!(
+            &error,
+            ExtractError::UnsafeEntryPath { path } if path == Path::new("/etc/escaped")
+        ));
+        assert!(fs::read_dir(extraction.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn rejects_an_entry_with_a_parent_top_level_component() {
+        let extraction = tempfile::tempdir().unwrap();
+        let bytes = archive(&[
+            Entry::File("repo-sha/inside", b"inside"),
+            Entry::File("../escaped", b"outside"),
+        ]);
+
+        let error = extract_github_archive(&bytes, extraction.path()).unwrap_err();
+
+        assert!(matches!(
+            &error,
+            ExtractError::UnsafeEntryPath { path } if path == Path::new("../escaped")
+        ));
+        assert!(fs::read_dir(extraction.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn skips_leading_current_directory_components_before_the_top_level_directory() {
+        let extraction = tempfile::tempdir().unwrap();
+        let bytes = archive(&[
+            Entry::Directory("./"),
+            Entry::Directory("./repo-sha/"),
+            Entry::Directory("./repo-sha/nested/"),
+            Entry::File("./repo-sha/x", b"top"),
+            Entry::File("./repo-sha/nested/y", b"nested"),
+        ]);
+
+        extract_github_archive(&bytes, extraction.path()).expect("extract archive");
+
+        assert_eq!(
+            fs::read_to_string(extraction.path().join("x")).unwrap(),
+            "top"
+        );
+        assert_eq!(
+            fs::read_to_string(extraction.path().join("nested/y")).unwrap(),
+            "nested"
+        );
+        assert!(!extraction.path().join("repo-sha").exists());
+    }
+
+    #[test]
+    fn extracts_a_github_archive_below_its_top_level_directory() {
+        let extraction = tempfile::tempdir().unwrap();
+        let bytes = archive(&[
+            Entry::PaxGlobalHeader(
+                "pax_global_header",
+                b"52 comment=0123456789abcdef0123456789abcdef01234567\n",
+            ),
+            Entry::Directory("repo-sha/"),
+            Entry::File("repo-sha/x", b"inside"),
+        ]);
+
+        extract_github_archive(&bytes, extraction.path()).expect("extract archive");
+
+        let mut names = fs::read_dir(extraction.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["x"]);
+        assert_eq!(
+            fs::read_to_string(extraction.path().join("x")).unwrap(),
+            "inside"
+        );
     }
 
     #[test]
