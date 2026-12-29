@@ -1,6 +1,9 @@
 # Installation
 
-Install the `oqtopus` command with the installer script:
+This guide covers OQTOPUS CLI v2. While v2 is in prerelease, follow
+[Choosing A Version](#choosing-a-version) to install it explicitly. The
+installer command below selects the latest stable release, which is v1 until
+v2.0.0 is released.
 
 ```bash
 curl -LsSf https://raw.githubusercontent.com/oqtopus-team/oqtopus-cli/main/scripts/install.sh | sh
@@ -20,11 +23,12 @@ The installer requires `curl` and `tar`. Installing v2 or later also requires
 ## Choosing A Version
 
 If `--version` is omitted, the installer resolves the latest stable `vX.Y.Z`
-release. Prereleases such as `v2.0.0-beta.1` are installed only when requested
-explicitly:
+release. To install a prerelease, choose its tag from
+[GitHub Releases](https://github.com/oqtopus-team/oqtopus-cli/releases) and
+pass it to `--version`.
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/oqtopus-team/oqtopus-cli/main/scripts/install.sh | sh -s -- --version v2.0.0-beta.1
+curl -LsSf https://raw.githubusercontent.com/oqtopus-team/oqtopus-cli/main/scripts/install.sh | sh -s -- --version v2.0.0-beta.2
 ```
 
 How the installer obtains the CLI depends on the major version:
@@ -34,11 +38,8 @@ How the installer obtains the CLI depends on the major version:
 | v1          | The shell-script CLI, extracted from the tagged source archive                         |
 | v2 or later | The prebuilt binary for your platform, verified against the release's `SHA256SUMS` file |
 
-Until v2.0.0 is released, the latest stable release is a v1 release, so the
-default installation is still the shell-script CLI. Request a v2 prerelease
-with `--version` to try the new CLI. See
-[Migrating From v1](./migrating-from-v1.md) before upgrading an existing
-installation.
+See [Migrating From v1](./migrating-from-v1.md) before upgrading an existing
+v1 installation.
 
 Running the installer again replaces the installed `oqtopus` with the requested
 version. To roll back, install an earlier version with `--version`.
@@ -80,6 +81,11 @@ with `--version`.
 Windows is not supported.
 
 ## Prerequisites
+
+### uv
+
+Install [uv](https://docs.astral.sh/uv/) and make it available on `PATH` before
+installing components. The CLI also uses it to launch services.
 
 ### Docker
 

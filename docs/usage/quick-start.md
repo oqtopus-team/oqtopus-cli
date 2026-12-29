@@ -3,6 +3,9 @@
 This page covers two workflows: **cloud-local** and **backend**. Choose the
 one that matches your use case.
 
+Before starting, install the CLI and check the
+[prerequisites](./installation.md#prerequisites).
+
 ## Cloud-Local Quick Start
 
 This guide creates a local cloud-local environment, installs the cloud-local

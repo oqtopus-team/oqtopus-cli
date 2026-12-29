@@ -22,9 +22,6 @@ Release installs are stored under the backend installation root recorded in
 `.metadata`. Each component version has its own isolated directory and virtual
 environment, shared across backend environments on the same machine.
 
-Branch installs clone the component repository directly into
-`$ENV_ROOT/<component>/` and are local to that environment.
-
 The installable components are not the same as the process targets used by
 `start` and `stop`. In particular, `engine` is installed as one component, but
 it provides multiple managed services such as `core`, `sse_engine`,
@@ -206,9 +203,7 @@ run:
 oqtopus backend build sse-runtime
 ```
 
-The Docker build uses `SSE_CONTAINER_IMAGE` from `config/.env`. The build
-arguments `UID` and `GID` are set automatically from the current user with
-`id -u` and `id -g`; they do not need to be written in `config/.env`.
+The Docker build uses `SSE_CONTAINER_IMAGE` from `config/.env`.
 
 If Docker is unavailable, `SSE_CONTAINER_IMAGE` is missing, or the Docker build
 fails, the engine install fails and the `engine_version` binding is not updated.

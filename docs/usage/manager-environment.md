@@ -14,7 +14,8 @@ useful when testing in-development templates):
 oqtopus init <env_name> --template manager --branch <branch>
 ```
 
-Manager commands must be run from the root of this environment.
+Run manager commands from the root of this environment. `manager versions`
+also works outside an environment.
 
 [OQTOPUS Manager](https://github.com/oqtopus-team/oqtopus-manager) is a
 local/on-prem web application that lets operators manage multiple OQTOPUS
@@ -98,6 +99,4 @@ per-service subdirectory, unlike backend and cloud-local environments.
 ## `pids/`
 
 `pids/` stores the PID file for the manager service (`pids/manager.pid`). The
-CLI uses this file to detect the running process and to stop it safely. A
-stale PID file is removed automatically when the recorded process no longer
-exists.
+CLI uses this file to track the running process.

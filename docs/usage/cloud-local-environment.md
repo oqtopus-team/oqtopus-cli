@@ -14,7 +14,8 @@ useful when testing in-development templates):
 oqtopus init <env_name> --template cloud-local --branch <branch>
 ```
 
-Cloud-local commands must be run from the root of this environment.
+Run cloud-local commands from the root of this environment.
+`cloud-local versions` also works outside an environment.
 
 ## Environment Name
 
@@ -84,9 +85,9 @@ settings and instructions for updating an existing environment.
 
 `logs/` contains one directory for each managed service.
 
-Runtime stdout and stderr for background-started services are written to
-`logs/<service>/service.log`. Use `--foreground` to see output directly in the
-terminal instead.
+Runtime stdout and stderr for background process services are written to
+`logs/<service>/service.log`. Use `--foreground` to see their output directly
+in the terminal.
 
 ## `pids/`
 
