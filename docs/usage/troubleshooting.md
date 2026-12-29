@@ -16,7 +16,8 @@ Add that directory to your shell `PATH`, then restart your shell.
 
 ## `.metadata not found`
 
-Backend commands must be run from inside a backend environment created by:
+Run backend environment commands, such as `backend status`, from the root of
+an environment created with `init`.
 
 ```bash
 oqtopus init <env_name> --template backend
@@ -90,9 +91,8 @@ oqtopus backend build sse-runtime
 
 ## `uv` Is Required
 
-Backend and cloud-local components are synchronized and launched with `uv`.
-
-Install `uv` before installing or starting components.
+Install `uv` and add it to `PATH` before installing or updating components or
+starting services.
 
 ## Service Fails Because Its Python Environment Is Missing Or Outdated
 
@@ -190,14 +190,12 @@ Inspect the process and stop it manually if required.
 
 ## Logs Are Missing
 
-OQTOPUS CLI creates log directories, but it does not create log files.
-
-For backend environments, log files appear only after the backend applications
-write them according to the `logging.yaml` files under `config/`.
-
-For cloud-local environments, runtime stdout and stderr are written to
-`$ENV_ROOT/logs/<service>/service.log` for each service started in background
-mode.
+- Backend applications write their own logs according to their `logging.yaml`
+  files under `config/`.
+- OQTOPUS Manager writes to `logs/app.log` by default, as configured in
+  `config/logging.yaml`.
+- The CLI writes stdout and stderr from background cloud-local process
+  services to `$ENV_ROOT/logs/<service>/service.log`.
 
 ## Docker Compose Is Required For Cloud-Local DB
 

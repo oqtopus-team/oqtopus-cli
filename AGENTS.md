@@ -39,9 +39,9 @@ scripts/install.sh       end-user installer (POSIX sh, not Bash)
 ```
 
 Read `design/runtime_architecture.md` before changing module boundaries, process
-startup, or text handling, and `design/rust_migration.md` for the recorded
-compatibility decisions and their rationale. Those documents win over this file
-on design questions; this file wins on workflow.
+startup, text handling, or other compatibility-sensitive behavior. See
+`design/error.md` for error handling and diagnostic compatibility. Those
+documents govern design questions. This file governs workflow.
 
 ## Commands
 
@@ -85,6 +85,10 @@ change, never a drive-by cleanup.
   structs; `src/text.rs` renders them into a `Write` sink. Do not build output by
   formatting strings inside command logic — a future `--json` renderer must be able
   to serialize the same data.
+- **Error handling.** Outside tests, propagate failures that can occur at runtime
+  without using `unwrap` or `expect`. Reserve `expect` for internal invariants.
+  Keep secret values out of error messages, causes displayed to users, and
+  hints. Identify the relevant variable or file by name where useful.
 - **Help text is byte-stable.** It is pinned by snapshots. Reformat it only as a
   deliberate, reviewed change.
 - **Text is UTF-8.** Metadata and other text files use `String`/`&str`, and invalid

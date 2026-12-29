@@ -17,9 +17,6 @@ Release installs are stored under the manager installation root
 (`~/.local/share/oqtopus/manager/releases/`), shared across manager
 environments on the same machine.
 
-Branch installs clone the repository directly into `$ENV_ROOT/manager/` and
-are local to that environment.
-
 ## List Available Versions
 
 ```bash

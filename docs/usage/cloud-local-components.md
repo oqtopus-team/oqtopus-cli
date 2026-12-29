@@ -25,9 +25,6 @@ Release installs are stored under the cloud-local installation root
 (`~/.local/share/oqtopus/cloud-local/releases/`), shared across environments
 on the same machine.
 
-Branch installs clone the repository directly into `$ENV_ROOT/<component>/`
-and are local to that environment.
-
 ## List Available Versions
 
 ```bash
@@ -39,8 +36,8 @@ Example output:
 ```text
 cloud:
 * branch:develop (installed)
-  v1.6.0 (installed)
-  v1.5.0
+  v1.8.0 (installed)
+  v1.6.0
 ```
 
 Branch installs appear at the top of the list with `(installed)`.
@@ -66,7 +63,7 @@ oqtopus cloud-local install cloud
 Install a specific version:
 
 ```bash
-oqtopus cloud-local install cloud v1.6.0
+oqtopus cloud-local install cloud v1.8.0
 ```
 
 ## Install From A Branch
@@ -105,7 +102,7 @@ Installs the latest stable version and updates the environment binding.
 ## Uninstall A Component Version
 
 ```bash
-oqtopus cloud-local uninstall cloud v1.6.0
+oqtopus cloud-local uninstall cloud v1.8.0
 ```
 
 Removes the selected local release directory from the installation root.

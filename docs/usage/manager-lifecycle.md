@@ -18,8 +18,8 @@ service name argument for `start`, `stop`, `restart`, or `status`.
 oqtopus manager start
 ```
 
-If the service is already running, `start` fails instead of starting a
-duplicate process.
+If the service is already running, `start` reports its PID and exits
+successfully.
 
 Started services are detached from the short-lived CLI process and continue
 running after `oqtopus manager start` exits.

@@ -45,8 +45,9 @@ oqtopus-cli/
 └─ README.md           # Project overview
 ```
 
-Read `design/runtime_architecture.md` and `design/rust_migration.md` before changing
-module boundaries or compatibility-sensitive behavior.
+Read `design/runtime_architecture.md` before changing module boundaries or
+compatibility-sensitive behavior. See `design/error.md` for error handling
+and diagnostic compatibility.
 
 ## Building And Testing
 

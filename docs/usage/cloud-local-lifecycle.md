@@ -77,10 +77,11 @@ For `db`, the cloud infra command handles already-running containers and setup.
 oqtopus cloud-local start user
 ```
 
-For `db`, this runs `oqtopus-cloud-infra start` from the installed cloud
-component's `backend/` directory. The cloud command owns container startup,
-readiness checks, database migrations, seeding, and storage initialization.
-It resumes stopped containers when starting them again.
+Starting `db` runs `oqtopus-cloud-infra start` from the installed cloud
+component's `backend/` directory and waits for it to finish. The cloud command
+owns container startup, readiness checks, database migrations, seeding, and
+storage initialization. It resumes stopped containers when starting them
+again. Its output appears in the terminal regardless of `--foreground`.
 
 The database and process commands use `uv run --no-sync` with the environment
 prepared by `install` or `update`. Starting services does not synchronize Python
@@ -90,7 +91,7 @@ running the command.
 For other services, the process is started in the background and its PID
 is written to `$ENV_ROOT/pids/<service>.pid`.
 
-For debugging, start a single service in foreground mode:
+To debug a single process service, start it in foreground mode:
 
 ```bash
 oqtopus cloud-local start user --foreground

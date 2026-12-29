@@ -17,7 +17,8 @@ useful when testing in-development templates):
 oqtopus init <env_name> --template backend --branch <branch>
 ```
 
-Backend commands must be run from the root of this environment.
+Run backend commands from the root of this environment. `backend versions`
+also works outside an environment.
 
 ## Environment Name
 
@@ -114,8 +115,6 @@ files. Log files are created by the backend applications according to their
 `pids/` stores PID files for managed services.
 
 The CLI uses these files to detect running services and to stop them safely.
-Stale PID files are removed automatically when the recorded process no longer
-exists.
 
 ## `sse_work/`
 

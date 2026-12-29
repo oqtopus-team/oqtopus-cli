@@ -8,9 +8,7 @@ users only need to reinstall the CLI.
 
 - Every v1 command and option, including help text and shell completion.
 - The text output of `status`, `info`, and `versions`, which OQTOPUS Manager
-  parses, as well as exit statuses and the stdout/stderr split. See
-  [Known Differences In v2 Prereleases](#known-differences-in-v2-prereleases)
-  for the exceptions that remain before v2.0.0.
+  parses, as well as exit statuses and the stdout/stderr split.
 - The environment layout: `.metadata`, `config/.env`, `logs/`, and `pids/`.
 - Component releases installed in the shared data directory.
 
@@ -22,12 +20,13 @@ versions use the same PID files.
 
 ## Upgrading
 
-1. Install v2 with the installer. Until v2.0.0 is released, request a v2
-   release explicitly:
+If a cloud-local environment is running a cloud component older than v1.8.0,
+stop its services with the CLI that started them before upgrading. Follow
+[Upgrading From A Cloud Before v1.8.0](./cloud-local-lifecycle.md#upgrading-from-a-cloud-before-v180).
 
-    ```bash
-    curl -LsSf https://raw.githubusercontent.com/oqtopus-team/oqtopus-cli/main/scripts/install.sh | sh -s -- --version v2.0.0-beta.1
-    ```
+1. Install v2 as described under
+   [Choosing A Version](./installation.md#choosing-a-version). While v2 is in
+   prerelease, pass its tag explicitly with `--version`.
 
     Use the same `--bin-dir` as the v1 installation, if you changed it, so the
     new executable replaces the old one. OQTOPUS Manager runs `oqtopus` from
@@ -57,19 +56,6 @@ invocations.
 - Prebuilt binaries are published for Linux (`x86_64`, `aarch64`) and macOS
   on Apple silicon. Intel-based macOS is not supported. See
   [Supported Platforms](./installation.md#supported-platforms).
-
-## Known Differences In v2 Prereleases
-
-`v2.0.0-beta.1` does not include the following v1.1.0 changes. They will be
-included in v2.0.0:
-
-- Services are started with `uv run --no-sync`, so starting a service does not
-  synchronize its virtual environment.
-- The cloud-local `db` is managed through `oqtopus-cloud-infra`, and
-  `cloud-local status` reports `db: Partially running (...)` with the names of
-  the running database and storage services.
-
-If you rely on these behaviors, keep v1.1.0 until v2.0.0 is released.
 
 ## Rolling Back
 

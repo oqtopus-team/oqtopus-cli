@@ -2,7 +2,7 @@
 
 This page summarizes the user-facing OQTOPUS CLI commands.
 
-Arguments must be valid UTF-8. Invalid arguments produce an `Error: ...` message
+Arguments must be valid UTF-8. Non-UTF-8 arguments produce an `Error: ...` message
 on stderr and exit status 1. An empty command word shows help, including after
 `backend`, `cloud-local`, or `manager`. For `backend` and `cloud-local`, an empty
 `start` or `install` target shows command usage and exits with status 1.
@@ -65,8 +65,9 @@ oqtopus cloud-local uninstall <cloud|frontend|admin> branch:<branch>
 releases independently.
 
 `install` accepts either a release version tag (e.g., `v1.2.3`) or a branch
-reference in the form `branch:<branch>` (e.g., `branch:develop`). Branch
-installs clone the repository into `$ENV_ROOT/<component>/`.
+reference in the form `branch:<branch>` (e.g., `branch:develop`). A branch
+install downloads the branch head's source archive and extracts it into
+`$ENV_ROOT/<component>/`.
 
 `uninstall` with `branch:<branch>` removes `$ENV_ROOT/<component>/` and clears
 the binding from `.metadata`.
@@ -75,7 +76,7 @@ the binding from `.metadata`.
 
 ```bash
 oqtopus cloud-local start <db|user|provider|admin|user_signup|worker|all>
-oqtopus cloud-local start <db|user|provider|admin|user_signup|worker> --foreground
+oqtopus cloud-local start <user|provider|admin|user_signup|worker> --foreground
 oqtopus cloud-local stop <db|user|provider|admin|user_signup|worker|all>
 oqtopus cloud-local restart <db|user|provider|admin|user_signup|worker|all>
 oqtopus cloud-local status
@@ -100,9 +101,9 @@ install time, and reject a missing `.venv` before running anything.
 `start all` starts services in the order: `db`, `worker`, `user_signup`,
 `admin`, `provider`, `user`. `stop all` uses the reverse order.
 
-`--foreground` is available only for `start` with a single service target.
-Runtime stdout and stderr are visible in the terminal; logs are written to
-`$ENV_ROOT/logs/<service>/service.log` for background starts.
+Use `--foreground` with a single process service to see runtime stdout and
+stderr in the terminal. Background process services write those streams to
+`$ENV_ROOT/logs/<service>/service.log`.
 
 `status` shows PIDs for process services. For `db` it runs
 `oqtopus-cloud-infra status` from the installed cloud component and prints
@@ -136,6 +137,7 @@ oqtopus backend install all [--skip-sse-build]
 oqtopus backend build sse-runtime
 oqtopus backend update <engine|tranqu|gateway>
 oqtopus backend uninstall <engine|tranqu|gateway> <version>
+oqtopus backend uninstall <engine|tranqu|gateway> branch:<branch>
 ```
 
 `install all` installs the latest stable `engine`, `tranqu`, and `gateway`
@@ -143,9 +145,9 @@ releases independently.
 
 `install` accepts either a release version tag (e.g., `v1.2.3`) or a branch
 reference in the form `branch:<branch>` (e.g., `branch:develop`). Release
-installs are stored in the shared installation root. Branch installs clone the
-repository directly into `$ENV_ROOT/<component>/` and always re-clone on
-repeated runs.
+installs are stored in the shared installation root. Each branch install
+replaces `$ENV_ROOT/<component>/` with the branch head's source archive
+contents.
 
 `install engine` and `install all` build the `sse_runtime` Docker image by
 default. Use `--skip-sse-build` to defer only that Docker build, then run
@@ -213,9 +215,8 @@ a component name argument: manager has a single installable component.
 
 `install` accepts either a release version tag (e.g., `v0.1.0`) or a branch
 reference in the form `branch:<branch>` (e.g., `branch:develop`). Release
-installs are stored in the shared installation root. Branch installs clone the
-repository directly into `$ENV_ROOT/manager` and always re-clone on repeated
-runs.
+installs are stored in the shared installation root. Each branch install
+replaces `$ENV_ROOT/manager` with the branch head's source archive contents.
 
 `versions` lists available stable versions from remote GitHub tags and does
 not require a manager environment. When run inside a manager environment, it
@@ -256,4 +257,4 @@ oqtopus backend help
 oqtopus backend install help
 ```
 
-The same pattern applies to backend subcommands.
+The same pattern applies to cloud-local and manager subcommands.
